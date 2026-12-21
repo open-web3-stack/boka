@@ -25,6 +25,32 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test func hostCallResumesWithGuestRegistersAndGas() async {
+        struct Context: InvocationContext {
+            var context: Void = ()
+
+            func dispatch(index: UInt32, state: VMState) async -> ExecOutcome {
+                #expect(index == 7)
+                state.consumeGas(Gas(17))
+                state.writeRegister(Registers.Index(raw: 8), 1)
+                return .continued
+            }
+        }
+
+        // ecalli 7, fallthrough, jump_ind r0
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data([0, 0, 5, 10, 7, 1, 50, 0, 13]))
+        func run(_ mode: ExecutionMode) async -> (ExitReason, Gas, Data?) {
+            await invokePVM(config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                            gas: Gas(1000), argumentData: Data([42, 43]), ctx: Context())
+        }
+        let reference = await run([])
+        let result = await run(.jit)
+        #expect(reference.0 == .halt)
+        #expect(result.0 == .halt)
+        #expect(result.1 == reference.1)
+        #expect(result.2 == Data([42]))
+    }
+
     @Test(arguments: [
         // Read a byte of input into r8, which sets the return length.
         ([124, 0x78], true),

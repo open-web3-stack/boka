@@ -175,22 +175,17 @@ private func dispatchHostCall_C_Trampoline(
     guestMemoryBasePtr: UnsafeMutablePointer<UInt8>,
     guestMemorySize: UInt32,
     guestGasPtr: UnsafeMutablePointer<UInt64>,
-    invocationContextPtr: UnsafeMutableRawPointer?,
+    invocationContextPtr _: UnsafeMutableRawPointer?,
 ) -> UInt32 {
     guard let ownerCtxPtr = opaqueOwnerContext else {
         return JITHostCallError.internalErrorInvalidContext.rawValue
     }
-    let backendInstance = Unmanaged<ExecutorBackendJIT>.fromOpaque(ownerCtxPtr).takeUnretainedValue()
-
-    // Call the instance method that handles the dispatch
-    return backendInstance.dispatchHostCall(
-        hostCallIndex: hostCallIndex,
-        guestRegistersPtr: guestRegistersPtr,
-        guestMemoryBasePtr: guestMemoryBasePtr,
-        guestMemorySize: guestMemorySize,
-        guestGasPtr: guestGasPtr,
-        invocationContextPtr: invocationContextPtr,
-    )
+    let context = Unmanaged<JITExecutionContext>.fromOpaque(ownerCtxPtr).takeUnretainedValue()
+    guard let handler = context.syncHostCallHandler else {
+        return JITHostCallError.internalErrorInvalidContext.rawValue
+    }
+    // The metered block pays for ecalli. The host function charges its own gas.
+    return handler(hostCallIndex, guestRegistersPtr, guestMemoryBasePtr, guestMemorySize, guestGasPtr)
 }
 
 // ⚠️ CRITICAL: ExecutorBackendJIT Concurrency Model
@@ -291,13 +286,11 @@ private final class JITExecutionContext {
         // This avoids passing Swift object headers to C++ code
         jitHostFunctionTablePtr = UnsafeMutablePointer<JITHostFunctionTable>.allocate(capacity: 1)
 
-        // Initialize table with function pointer and default values
-        // Note: ownerContext is non-nullable per C++ definition, so we use UnsafeMutableRawPointer(bitPattern: 1)
-        // as a placeholder that will never be dereferenced (we use invocationContext instead)
+        // The execution owns this table for the duration of the synchronous native call.
         jitHostFunctionTablePtr.initialize(to: JITHostFunctionTable(
             dispatchHostCall: unsafeBitCast(trampolineFn, to: JITHostFunctionFn.self),
-            ownerContext: UnsafeMutableRawPointer(bitPattern: 1)!, // Non-null placeholder, never used
-            invocationContext: nil, // Will be set before execution
+            ownerContext: Unmanaged.passUnretained(self).toOpaque(),
+            invocationContext: nil,
             jumpTableData: nil,
             jumpTableSize: 0,
             jumpTableEntrySize: 0,
@@ -353,62 +346,6 @@ final class ExecutorBackendJIT {
     deinit {
         // Clear the code cache (frees dispatcher tables and function code for all cached entries)
         codeCache.clear()
-    }
-
-    /// Simple synchronous handler for host functions
-    /// This is the bridge between the sync world of JIT and the async world of Swift
-    fileprivate func dispatchHostCall(
-        hostCallIndex: UInt32,
-        guestRegistersPtr: UnsafeMutablePointer<UInt64>,
-        guestMemoryBasePtr: UnsafeMutablePointer<UInt8>,
-        guestMemorySize: UInt32,
-        guestGasPtr: UnsafeMutablePointer<UInt64>,
-        invocationContextPtr: UnsafeMutableRawPointer?,
-    ) -> UInt32 { // Return value for guest (e.g., to be put in R0) or error code
-        logger.debug("Swift: dispatchHostCall received call for index \(hostCallIndex)")
-
-        // Fixed gas cost for host function call setup
-        let hostCallSetupGasCost: UInt64 = 100
-
-        // Check if we have enough gas for the host call setup
-        if guestGasPtr.pointee < hostCallSetupGasCost {
-            logger.error("Swift: Gas exhausted during host function call setup")
-            return JITHostCallError.gasExhausted.rawValue
-        }
-
-        // Deduct gas for host call setup
-        guestGasPtr.pointee -= hostCallSetupGasCost
-
-        // Extract JITExecutionContext from invocationContextPtr
-        guard let invocationContextPtr else {
-            logger.error("Swift: invocationContextPtr is nil")
-            return JITHostCallError.internalErrorInvalidContext.rawValue
-        }
-
-        let context = Unmanaged<JITExecutionContext>.fromOpaque(invocationContextPtr).takeUnretainedValue()
-
-        // Use the syncHandler to handle host calls
-        if let handler = context.syncHostCallHandler {
-            let result = handler(hostCallIndex, guestRegistersPtr, guestMemoryBasePtr, guestMemorySize, guestGasPtr)
-
-            // Fixed gas cost for host function call teardown
-            let hostCallTeardownGasCost: UInt64 = 50
-
-            // Check if we have enough gas for teardown
-            if guestGasPtr.pointee < hostCallTeardownGasCost {
-                logger.error("Swift: Gas exhausted during host function call teardown")
-                return JITHostCallError.gasExhausted.rawValue
-            }
-
-            // Deduct gas for host call teardown
-            guestGasPtr.pointee -= hostCallTeardownGasCost
-
-            logger.debug("Swift: Host function \(hostCallIndex) executed successfully via sync handler")
-            return result
-        } else {
-            logger.error("Swift: No host function handler available")
-            return JITHostCallError.internalErrorInvalidContext.rawValue
-        }
     }
 
     func execute(
@@ -643,13 +580,7 @@ final class ExecutorBackendJIT {
             // Set up the synchronous handler that will bridge to async context if invoked
             // We're capturing the invocationContext into a closure that will be called synchronously
             if let invocationContext = ctx {
-                // Initialize the synchronous handler
-                // Use [weak self] to avoid retain cycle (cleanup happens in defer block)
-                context.syncHostCallHandler = { [weak self] hostCallIndex, guestRegistersPtr, guestMemoryBasePtr, guestMemorySize, guestGasPtr -> UInt32 in
-                    guard let self else {
-                        return JITHostCallError.internalErrorInvalidContext.rawValue
-                    }
-
+                context.syncHostCallHandler = { [unowned context, logger] hostCallIndex, guestRegistersPtr, guestMemoryBasePtr, guestMemorySize, guestGasPtr -> UInt32 in
                     guard let programCode = context.currentProgramCode else {
                         logger.error("No program code available for host call")
                         return JITHostCallError.internalErrorInvalidContext.rawValue
@@ -757,9 +688,6 @@ final class ExecutorBackendJIT {
                 // Clear the handler if no context provided
                 context.syncHostCallHandler = nil
             }
-
-            // Update the invocation context in the JIT host function table
-            context.jitHostFunctionTablePtr.pointee.invocationContext = nil // We're using the syncHandler now
 
             // Get pointer to heap-allocated JITHostFunctionTable
             let invocationContextPointer = UnsafeMutableRawPointer(context.jitHostFunctionTablePtr)

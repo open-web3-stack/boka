@@ -983,7 +983,10 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
 
             // Call the trampoline
             a.mov(x86::rax, reinterpret_cast<uint64_t>(&pvm_host_call_trampoline));
+            // Six saved registers leave rsp eight bytes short of SysV call alignment.
+            a.sub(rsp, 8);
             a.call(x86::rax);
+            a.add(rsp, 8);
 
             // Check result (eax contains error code or return value)
             // Any value >= 0xFFFF_FFFA is an error (hostRequestedHalt, pageFault, gasExhausted,
@@ -998,9 +1001,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             // - 0xFFFFFFFE (4294967294) = hostFunctionNotFound
             // - 0xFFFFFFFF (4294967295) = hostFunctionThrewError
             a.jae(epilogueLabel);  // Jump if above or equal (error range) - preserves eax
-
-            // Store result in R0
-            a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);
 
             goto next_instruction;
         }

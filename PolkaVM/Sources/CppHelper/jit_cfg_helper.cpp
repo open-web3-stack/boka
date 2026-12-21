@@ -284,20 +284,17 @@ bool ControlFlowGraph::isJump(uint8_t opcode) {
 bool ControlFlowGraph::isTerminator(uint8_t opcode) {
     // Terminators are instructions that never fall through:
     // - Trap: Unconditional trap
-    // - Halt: Normal termination
+    // Opcode 1 is fallthrough. A successful ecalli also resumes at the next instruction.
     // - Jump: Unconditional jump
     // - JumpInd: Indirect jump
     // - LoadImmJump: Load and unconditional jump
     // - LoadImmJumpInd: Load and indirect jump
-    // - Ecalli: Environment call (may or may not return, treat as terminator for safety)
     return
         opcode_is(opcode, Opcode::Trap) ||
-        opcode_is(opcode, Opcode::Halt) ||
         opcode_is(opcode, Opcode::Jump) ||
         opcode_is(opcode, Opcode::JumpInd) ||
         opcode_is(opcode, Opcode::LoadImmJump) ||
-        opcode_is(opcode, Opcode::LoadImmJumpInd) ||
-        opcode_is(opcode, Opcode::Ecalli);
+        opcode_is(opcode, Opcode::LoadImmJumpInd);
 }
 
 bool ControlFlowGraph::isReachable(uint32_t pc) const {
