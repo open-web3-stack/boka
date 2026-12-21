@@ -3,7 +3,7 @@
 
 #include "helper.hh"
 #include "jit_gas_costs.hh"
-#include "jit_memory.hh"
+#include "a64_registers.hh"
 #include "runtime_context_internal.hh"
 #include "jit_label_manager.hh"
 #include "jit_control_flow.hh"
@@ -666,33 +666,9 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             continue;
         }
 
-        // === Division Instructions with Zero-Check ===
-        // Division by zero causes undefined behavior - must check explicitly
-        // Format: [opcode][dest_reg][src_reg] = 3 bytes
-        if (opcode_is(opcode, Opcode::DivU32) ||
-            opcode_is(opcode, Opcode::DivS32) ||
-            opcode_is(opcode, Opcode::RemU32) ||
-            opcode_is(opcode, Opcode::RemS32) ||
-            opcode_is(opcode, Opcode::DivU64) ||
-            opcode_is(opcode, Opcode::DivS64) ||
-            opcode_is(opcode, Opcode::RemU64) ||
-            opcode_is(opcode, Opcode::RemS64)) {
-            // Decode instruction: [opcode][dest_reg][src_reg]
-            uint8_t dest_reg = codeBuffer[pc + 1];
-            uint8_t src_reg = codeBuffer[pc + 2];
-
-            // Load divisor into x1 for check
-            a.ldr(a64::x1, a64::ptr(a64::x19, src_reg * 8));
-
-            // Check if divisor is zero
-            a.cmp(a64::x1, 0);
-            a.b_eq(panicLabel);  // If zero, jump to panic (division by zero)
-
-            // Not zero - proceed with division using dispatcher
-            if (!jit_emitter_emit_basic_block_instructions(&a, "aarch64", codeBuffer, pc, pc + instrSize)) {
-                return 3; // Compilation error
-            }
-
+        RegisterOp op;
+        if (RegisterOp::decode(codeBuffer + pc, instrSize, op)) {
+            if (!emitRegisters(a, op)) return 3;
             continue;
         }
 
@@ -783,157 +759,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             a.movk(a64::x8, imm2, 32);
             a.movk(a64::x8, imm3, 48);
             a.str(a64::x8, a64::ptr(a64::x19, destReg * 8));
-
-            continue;
-        }
-
-        // Add64: 64-bit addition
-        if (opcode_is(opcode, Opcode::Add64)) {
-            // Add64: [opcode][ra|rb<<4][rd] = 4 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            // Load ra and rb
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-
-            // Add
-            a.add(a64::x0, a64::x0, a64::x1);
-
-            // Store to rd
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // Sub64: 64-bit subtraction
-        if (opcode_is(opcode, Opcode::Sub64)) {
-            // Sub64: [opcode][ra|rb<<4][rd] = 4 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            // Load ra and rb
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-
-            // Subtract
-            a.sub(a64::x0, a64::x0, a64::x1);
-
-            // Store to rd
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // AddImm64: 64-bit add with sign-extended 32-bit immediate
-        if (opcode_is(opcode, Opcode::AddImm64)) {
-            // AddImm64: [opcode][packed_ra_rb][value_le32] = 6 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;  // dest register
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;  // source register
-
-            int32_t imm32;
-            memcpy(&imm32, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));  // source value
-            a.mov(a64::w1, static_cast<uint32_t>(imm32)); // low 32-bit immediate
-            a.sxtw(a64::x1, a64::w1); // sign-extend to 64-bit
-            a.add(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, ra * 8));  // store result
-
-            continue;
-        }
-
-        // Mul64: 64-bit multiplication
-        if (opcode_is(opcode, Opcode::Mul64)) {
-            // Mul64: [opcode][ra|rb<<4][rd] = 4 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.mul(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // ShloL64: logical shift-left by register (shift masked to 0-63)
-        if (opcode_is(opcode, Opcode::ShloL64)) {
-            // ShloL64: [opcode][ra|rb<<4][rd] = 3 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.and_(a64::x1, a64::x1, 0x3F);
-            a.lsl(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // ShloR64: logical shift-right by register (shift masked to 0-63)
-        if (opcode_is(opcode, Opcode::ShloR64)) {
-            // ShloR64: [opcode][ra|rb<<4][rd] = 3 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.and_(a64::x1, a64::x1, 0x3F);
-            a.lsr(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // SharR64: arithmetic shift-right by register (shift masked to 0-63)
-        if (opcode_is(opcode, Opcode::SharR64)) {
-            // SharR64: [opcode][ra|rb<<4][rd] = 3 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.and_(a64::x1, a64::x1, 0x3F);
-            a.asr(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // And: bitwise AND
-        if (opcode_is(opcode, Opcode::And)) {
-            // And: [opcode][ra|rb<<4][rd] = 3 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.and_(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // Or: bitwise OR
-        if (opcode_is(opcode, Opcode::Or)) {
-            // Or: [opcode][ra|rb<<4][rd] = 3 bytes
-            uint8_t ra = (codeBuffer[pc + 1] >> 0) & 0x0F;
-            uint8_t rb = (codeBuffer[pc + 1] >> 4) & 0x0F;
-            uint8_t rd = codeBuffer[pc + 2];
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, ra * 8));
-            a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
-            a.orr(a64::x0, a64::x0, a64::x1);
-            a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
 
             continue;
         }
