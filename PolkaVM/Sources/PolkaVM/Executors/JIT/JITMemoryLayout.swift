@@ -43,6 +43,9 @@ struct JITMemoryLayout {
     /// Total size of contiguous buffer
     let totalSize: UInt32
 
+    /// Exclusive end of the sparse mapping used by native code at original guest addresses.
+    let mappedSize: UInt32
+
     /// Create memory layout from StandardProgram
     ///
     /// - Parameter standardProgram: Program to extract memory layout from
@@ -93,6 +96,7 @@ struct JITMemoryLayout {
 
         // Zone 4: Argument zone
         let argumentInfo = memory.argumentZoneInfo
+        mappedSize = argumentInfo.data.isEmpty ? stackInfo.endAddress : argumentInfo.endAddress
         let argumentZone = Zone(
             baseOffset: currentOffset,
             originalBase: argumentInfo.startAddress,

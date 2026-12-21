@@ -26,6 +26,44 @@ let sumToNWithHostCall = Data([
 
 struct InvokePVMTests {
     @Test(arguments: [
+        // Read a byte of input into r8, which sets the return length.
+        ([124, 0x78], true),
+        // Store into the read-only input, or load from the guard page before it.
+        ([120, 0x78], false),
+        ([124, 0x78, 0xff], false),
+        // An eight-byte load starting at the last byte of the input page.
+        ([130, 0x78, 0xff, 0x0f], false),
+    ])
+    func argumentPageAccess(_ test: (instruction: [UInt8], readable: Bool)) async {
+        let count = test.instruction.count
+        let code = [0, 0, UInt8(count + 2)] + test.instruction + [50, 0, 1 | (1 << count)]
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data(code))
+        for mode in [ExecutionMode(), .jit] {
+            let (reason, _, output) = await invokePVM(
+                config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                gas: Gas(1000), argumentData: Data([1, 2]), ctx: nil,
+            )
+            #expect(reason == (test.readable ? .halt : .panic(.trap)))
+            #expect(output == (test.readable ? Data([1]) : nil))
+        }
+    }
+
+    @Test(arguments: [1, 4096, 4097])
+    func haltReturnsInitialArguments(length: Int) async {
+        // jump_ind r0 leaves r7 and r8 pointing to the original input.
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data([0, 0, 2, 50, 0, 1]))
+        let input = Data(repeating: 0xA5, count: length)
+        for mode in [ExecutionMode(), .jit] {
+            let (reason, _, output) = await invokePVM(
+                config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                gas: Gas(1000), argumentData: input, ctx: nil,
+            )
+            #expect(reason == .halt)
+            #expect(output == input)
+        }
+    }
+
+    @Test(arguments: [
         (207_072, 32, 32),
         (4_295_174_368, 32, 0),
         (207_072, 4_294_967_328, 0),

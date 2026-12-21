@@ -3,6 +3,7 @@
 
 #include "helper.hh"
 #include "jit_gas_costs.hh"
+#include "jit_memory.hh"
 #include "runtime_context_internal.hh"
 #include "jit_label_manager.hh"
 #include "jit_control_flow.hh"
@@ -300,7 +301,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
         uint8_t opcode = codeBuffer[pc];
         const bool variableOpcode = is_variable_length_opcode(opcode);
 
-        if (variableOpcode && skipTable != nullptr && pc < skipTableSize) {
+        if (skipTable != nullptr && pc < skipTableSize) {
             uint32_t skip = skipTable[pc];
             if (pc + skip + 1 > codeSize) {
                 uint32_t maxSkip = codeSize - pc - 1;
@@ -367,7 +368,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     // Setup VM environment registers
     a.mov(rbx, rdi);  // registers_ptr -> rbx
     a.mov(r12, rsi);  // memory_base_ptr -> r12
-    a.mov(x86::r13, x86::edx);  // memory_size -> r13 (zero-extends)
+    a.mov(x86::r13d, x86::edx);  // memory_size -> r13 (zero-extends)
     a.mov(r14, rcx);  // gas_ptr -> r14
     a.mov(r15d, r8d); // initial_pvm_pc -> r15d (PC)
     a.mov(rbp, r9);   // invocation_context_ptr -> rbp
@@ -1014,223 +1015,55 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
         // Opcode 1 (Halt/Fallthrough) is handled as normal instruction - just continues execution
         // Per spec, executing past program end will hit implicit Trap instructions
 
-        // === StoreImmInd Instructions ===
-        // Format: [opcode][packed_rA_lX][immed_X][immed_Y]
-        if (opcode_is(opcode, Opcode::StoreImmIndU8) ||
-            opcode_is(opcode, Opcode::StoreImmIndU16) ||
-            opcode_is(opcode, Opcode::StoreImmIndU32) ||
-            opcode_is(opcode, Opcode::StoreImmIndU64)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
+        {
+            MemoryOp mem;
+            if (MemoryOp::decode(codeBuffer + pc, instrSize, mem)) {
+                if (mem.indirect) {
+                    a.mov(eax, dword_ptr(rbx, mem.base * 8));
+                    if (mem.offset != 0) a.add(eax, mem.offset);
+                } else {
+                    a.mov(eax, uint32_t(mem.offset));
+                }
+                a.cmp(eax, 65536);
+                a.jb(panicLabel);
+                if (mem.width > 1) a.lea(rcx, ptr(rax, mem.width - 1));
+                a.cmp(mem.width > 1 ? rcx : rax, r13);
+                a.jae(pagefaultLabel);
+
+                a.mov(r10, qword_ptr(rbp, mem.load ? offsetof(JITHostFunctionTable, readMap) : offsetof(JITHostFunctionTable, writeMap)));
+                a.mov(edx, eax);
+                a.shr(edx, 12);
+                a.bt(dword_ptr(r10), edx);
+                a.jnc(pagefaultLabel);
+                if (mem.width > 1) {
+                    Label samePage = a.new_label();
+                    a.shr(ecx, 12);
+                    a.cmp(edx, ecx);
+                    a.je(samePage);
+                    a.bt(dword_ptr(r10), ecx);
+                    a.jnc(pagefaultLabel);
+                    a.bind(samePage);
+                }
+                if (mem.load) {
+                    switch (mem.width) {
+                        case 1: if (mem.signExtend) a.movsx(rcx, byte_ptr(r12, rax)); else a.movzx(ecx, byte_ptr(r12, rax)); break;
+                        case 2: if (mem.signExtend) a.movsx(rcx, word_ptr(r12, rax)); else a.movzx(ecx, word_ptr(r12, rax)); break;
+                        case 4: if (mem.signExtend) a.movsxd(rcx, dword_ptr(r12, rax)); else a.mov(ecx, dword_ptr(r12, rax)); break;
+                        case 8: a.mov(rcx, qword_ptr(r12, rax)); break;
+                    }
+                    a.mov(qword_ptr(rbx, mem.reg * 8), rcx);
+                } else {
+                    if (mem.immediate) a.mov(rcx, int64_t(mem.value));
+                    else a.mov(rcx, qword_ptr(rbx, mem.reg * 8));
+                    switch (mem.width) {
+                        case 1: a.mov(byte_ptr(r12, rax), cl); break;
+                        case 2: a.mov(word_ptr(r12, rax), cx); break;
+                        case 4: a.mov(dword_ptr(r12, rax), ecx); break;
+                        case 8: a.mov(qword_ptr(r12, rax), rcx); break;
+                    }
+                }
+                goto next_instruction;
             }
-
-            const uint8_t packed = codeBuffer[pc + 1];
-            const uint8_t base_reg = packed & 0x0F;
-            const uint32_t l_X = clamp_imm_len((packed >> 4) & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            const uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-
-            const int64_t offset = decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize));
-            const uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load base address from register
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, base_reg * 8));
-
-            // Add offset (truncate to 32-bit for parity with Swift interpreter)
-            a.mov(x86::ecx, static_cast<uint32_t>(offset));  // Zero-extend to 64-bit in rcx
-            a.add(x86::rax, x86::rcx);
-
-            // Per PVM spec pvm.tex lines 137-147: first 64KB (0x10000) must cause panic
-            a.cmp(x86::rax, 0x10000);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d); // memory_size
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Bitmap check: verify page is writable
-            // Load writeMap from JITHostFunctionTable (RBP)
-            a.mov(x86::r10, x86::qword_ptr(x86::rbp, offsetof(JITHostFunctionTable, writeMap)));
-
-            // If writeMap is null, skip bitmap check (allow all writes)
-            a.test(x86::r10, x86::r10);
-            Label skip_bitmap_check = a.new_label();
-            a.jz(skip_bitmap_check);
-
-            // Calculate page index: address / 4096 = address >> 12
-            a.mov(x86::r11, x86::rax);
-            a.shr(x86::r11, 12);
-
-            // Calculate byte index: page / 8 = page >> 3
-            a.mov(x86::rcx, x86::r11);
-            a.shr(x86::rcx, 3);
-
-            // Calculate bit index: page % 8 = page & 0x7
-            a.and_(x86::r11d, 0x7);
-
-            // Load bitmap byte
-            a.movzx(x86::r10d, x86::byte_ptr(x86::r10, x86::rcx));
-
-            // Test the bit using BT instruction
-            a.bt(x86::r10d, x86::r11);
-
-            // If bit is set, page is writable -> continue
-            a.jc(skip_bitmap_check);
-
-            // Page not writable -> page fault
-            a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);  // Save address to VM R0
-            a.jmp(pagefaultLabel);
-
-            a.bind(skip_bitmap_check);
-
-            // Store value
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-
-            if (opcode_is(opcode, Opcode::StoreImmIndU8)) {
-                a.mov(x86::dl, static_cast<uint8_t>(value));
-                a.mov(mem, x86::dl);
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU16)) {
-                a.mov(x86::dx, static_cast<uint16_t>(value));
-                a.mov(mem, x86::dx);
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU32)) {
-                a.mov(x86::edx, static_cast<uint32_t>(value));
-                a.mov(mem, x86::edx);
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU64)) {
-                a.mov(x86::rdx, value);
-                a.mov(mem, x86::rdx);
-            }
-
-            goto next_instruction;
-        }
-
-        // === StoreInd Instructions ===
-        // Format: [opcode][src_reg][base_reg][offset_32bit]
-        if (opcode_is(opcode, Opcode::StoreIndU8) ||
-            opcode_is(opcode, Opcode::StoreIndU16) ||
-            opcode_is(opcode, Opcode::StoreIndU32) ||
-            opcode_is(opcode, Opcode::StoreIndU64)) {
-            
-            uint8_t src_reg = codeBuffer[pc + 1];
-            uint8_t base_reg = codeBuffer[pc + 2];
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 3], 4);
-
-            // Load base address from register
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, base_reg * 8));
-
-            // Add offset (zero-extend to 64-bit by loading into 32-bit register first)
-            a.mov(x86::r8d, offset);  // Use r8d (32-bit) to ensure zero-extension
-            a.add(x86::rax, x86::r8);
-
-            // Per PVM spec pvm.tex lines 137-147: first 64KB (0x10000) must cause panic
-            a.cmp(x86::rax, 0x10000);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d); // memory_size
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Bitmap check: verify page is writable
-            a.mov(x86::r10, x86::qword_ptr(x86::rbp, offsetof(JITHostFunctionTable, writeMap)));
-            a.test(x86::r10, x86::r10);
-            Label skip_bitmap_check2 = a.new_label();
-            a.jz(skip_bitmap_check2);
-
-            a.mov(x86::r11, x86::rax);
-            a.shr(x86::r11, 12);
-            a.mov(x86::rcx, x86::r11);
-            a.shr(x86::rcx, 3);
-            a.and_(x86::r11d, 0x7);
-            a.movzx(x86::r10d, x86::byte_ptr(x86::r10, x86::rcx));
-            a.bt(x86::r10d, x86::r11);
-            a.jc(skip_bitmap_check2);
-
-            a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);
-            a.jmp(pagefaultLabel);
-
-            a.bind(skip_bitmap_check2);
-
-            // Load source value
-            a.mov(x86::rdx, x86::qword_ptr(x86::rbx, src_reg * 8));
-            
-            // Store value
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            
-            if (opcode_is(opcode, Opcode::StoreIndU8)) {
-                a.mov(mem, x86::dl);
-            } else if (opcode_is(opcode, Opcode::StoreIndU16)) {
-                a.mov(mem, x86::dx);
-            } else if (opcode_is(opcode, Opcode::StoreIndU32)) {
-                a.mov(mem, x86::edx);
-            } else if (opcode_is(opcode, Opcode::StoreIndU64)) {
-                a.mov(mem, x86::rdx);
-            }
-            
-            goto next_instruction;
-        }
-
-        // === LoadInd Instructions ===
-        // Format: [opcode][dest_reg][base_reg][offset_32bit]
-        if (opcode_is(opcode, Opcode::LoadIndU8) ||
-            opcode_is(opcode, Opcode::LoadIndI8) ||
-            opcode_is(opcode, Opcode::LoadIndU16) ||
-            opcode_is(opcode, Opcode::LoadIndI16) ||
-            opcode_is(opcode, Opcode::LoadIndU32) ||
-            opcode_is(opcode, Opcode::LoadIndI32) ||
-            opcode_is(opcode, Opcode::LoadIndU64)) {
-
-            uint8_t dest_reg = codeBuffer[pc + 1];
-            uint8_t base_reg = codeBuffer[pc + 2];
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 3], 4);
-
-            // Load base address from register
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, base_reg * 8));
-
-            // Add offset (zero-extend to 64-bit by loading into 32-bit register first)
-            a.mov(x86::r8d, offset);  // Use r8d (32-bit) to ensure zero-extension
-            a.add(x86::rax, x86::r8);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d); // memory_size
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-            
-            // Load value
-            if (opcode_is(opcode, Opcode::LoadIndU8)) {
-                a.movzx(x86::ecx, x86::byte_ptr(x86::r12, x86::rax));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndI8)) {
-                a.movsx(x86::rcx, x86::byte_ptr(x86::r12, x86::rax));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndU16)) {
-                a.movzx(x86::ecx, x86::word_ptr(x86::r12, x86::rax));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndI16)) {
-                a.movsx(x86::rcx, x86::word_ptr(x86::r12, x86::rax));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndU32)) {
-                a.mov(x86::ecx, x86::dword_ptr(x86::r12, x86::rax, 0, 0)); // 32-bit mov zero-extends
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndI32)) {
-                a.movsxd(x86::rcx, x86::dword_ptr(x86::r12, x86::rax, 0, 0)); // Sign-extend 32 to 64
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            } else if (opcode_is(opcode, Opcode::LoadIndU64)) {
-                a.mov(x86::rcx, x86::qword_ptr(x86::r12, x86::rax, 0, 0));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rcx);
-            }
-            
-            goto next_instruction;
         }
 
         // === Division Instructions with Zero-Check and Overflow-Check ===
@@ -1428,603 +1261,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             }
 
             a.bind(divisionDone);
-
-            goto next_instruction;
-        }
-
-        // === Load Instructions with Bounds Checking ===
-        // PVM Spec: addresses < 0x10000 (65536) → panic, addresses >= memory_size → page fault
-        // Format: [opcode][reg_index][address_32bit] (6 bytes)
-        if (opcode_is(opcode, Opcode::LoadU8) ||
-            opcode_is(opcode, Opcode::LoadI8) ||
-            opcode_is(opcode, Opcode::LoadU16) ||
-            opcode_is(opcode, Opcode::LoadI16) ||
-            opcode_is(opcode, Opcode::LoadU32) ||
-            opcode_is(opcode, Opcode::LoadI32) ||
-            opcode_is(opcode, Opcode::LoadU64)) {
-            // Decode instruction: [opcode][dest_reg][address_32bit]
-            uint8_t dest_reg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, uint64_t(address));
-
-            // Bounds check: address < 0x10000 → panic (reserved region)
-            a.cmp(x86::rax, 0x10000);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.cmp(x86::rax, x86::r13);  // Compare with full 64-bit memory_size
-            a.jae(pagefaultLabel);
-
-            // Bitmap check: verify page is readable
-            a.mov(x86::r10, x86::qword_ptr(x86::rbp, offsetof(JITHostFunctionTable, readMap)));
-            a.test(x86::r10, x86::r10);
-            Label skip_load_bitmap = a.new_label();
-            a.jz(skip_load_bitmap);
-
-            a.mov(x86::r11, x86::rax);
-            a.shr(x86::r11, 12);
-            a.mov(x86::rcx, x86::r11);
-            a.shr(x86::rcx, 3);
-            a.and_(x86::r11d, 0x7);
-            a.movzx(x86::r10d, x86::byte_ptr(x86::r10, x86::rcx));
-            a.bt(x86::r10d, x86::r11);
-            a.jc(skip_load_bitmap);
-
-            a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);
-            a.jmp(pagefaultLabel);
-
-            a.bind(skip_load_bitmap);
-
-            // If we get here, address is valid - inline the load instruction
-            // Load from memory into register, then store to VM register
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-
-            if (opcode_is(opcode, Opcode::LoadU8)) {
-                a.movzx(x86::eax, x86::byte_ptr(x86::r12, x86::rax));  // Zero-extend byte to 32-bit
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadI8)) {
-                a.movsx(x86::rax, x86::byte_ptr(x86::r12, x86::rax));  // Sign-extend byte to 64-bit
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadU16)) {
-                a.movzx(x86::eax, x86::word_ptr(x86::r12, x86::rax));  // Zero-extend word to 32-bit
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadI16)) {
-                a.movsx(x86::rax, x86::word_ptr(x86::r12, x86::rax));  // Sign-extend word to 64-bit
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadU32)) {
-                a.mov(x86::eax, x86::dword_ptr(x86::r12, x86::rax, 0, 0));  // 32-bit mov zero-extends automatically
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadI32)) {
-                a.movsxd(x86::rax, x86::dword_ptr(x86::r12, x86::rax, 0, 0));  // Sign-extend
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            } else if (opcode_is(opcode, Opcode::LoadU64)) {
-                a.mov(x86::rax, x86::qword_ptr(x86::r12, x86::rax, 0, 0));
-                a.mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
-            }
-
-            goto next_instruction;
-        }
-
-        // === Store Instructions with Bounds Checking ===
-        // NOTE: StoreU8/16/32 use direct addressing: [opcode][reg][address_32bit]
-        // StoreU64 is handled separately below with correct direct addressing format
-        if (opcode_is(opcode, Opcode::StoreU8) ||
-            opcode_is(opcode, Opcode::StoreU16) ||
-            opcode_is(opcode, Opcode::StoreU32)) {
-            // Decode instruction: [opcode][reg_index][address_32bit]
-            uint8_t srcReg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, uint64_t(address));
-
-            // Per PVM spec pvm.tex lines 137-147: first 64KB (0x10000) must cause panic
-            a.cmp(x86::rax, 0x10000);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.cmp(x86::rax, x86::r13);  // Compare with full 64-bit memory_size
-            a.jae(pagefaultLabel);
-
-            // Bitmap check: verify page is writable
-            a.mov(x86::r10, x86::qword_ptr(x86::rbp, offsetof(JITHostFunctionTable, writeMap)));
-            a.test(x86::r10, x86::r10);
-            Label skip_store_bitmap = a.new_label();
-            a.jz(skip_store_bitmap);
-
-            a.mov(x86::r11, x86::rax);
-            a.shr(x86::r11, 12);
-            a.mov(x86::rcx, x86::r11);
-            a.shr(x86::rcx, 3);
-            a.and_(x86::r11d, 0x7);
-            a.movzx(x86::r10d, x86::byte_ptr(x86::r10, x86::rcx));
-            a.bt(x86::r10d, x86::r11);
-            a.jc(skip_store_bitmap);
-
-            a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);
-            a.jmp(pagefaultLabel);
-
-            a.bind(skip_store_bitmap);
-
-            // Load source value from VM register
-            a.mov(x86::rdx, x86::qword_ptr(x86::rbx, srcReg * 8));
-
-            // Store to memory [VM_MEMORY_PTR + address]
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-
-            if (opcode_is(opcode, Opcode::StoreU8)) {
-                a.mov(mem, x86::dl);
-            } else if (opcode_is(opcode, Opcode::StoreU16)) {
-                a.mov(mem, x86::dx);
-            } else if (opcode_is(opcode, Opcode::StoreU32)) {
-                a.mov(mem, x86::edx);
-            }
-
-            goto next_instruction;
-        }
-
-        // === StoreImm Instructions with Bounds Checking ===
-        // PVM spec format: [opcode][len][immed_X][immed_Y]
-        if (opcode_is(opcode, Opcode::StoreImmU8)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);  // Load memory_size into ecx
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(x86::cl, static_cast<uint8_t>(value));
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::cl);
-
-            goto next_instruction;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU16)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);  // Load memory_size into ecx
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(x86::cx, static_cast<uint16_t>(value));
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::cx);
-
-            goto next_instruction;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU32)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);  // Load memory_size into ecx
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(x86::ecx, static_cast<uint32_t>(value));
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::ecx);
-
-            goto next_instruction;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU64)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into rax (zero-extended from 32-bit)
-            // mov to 64-bit register zero-extends automatically
-            a.mov(x86::rax, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);  // Load memory_size into ecx
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(x86::rcx, value);
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::rcx);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndU32: Load 32-bit unsigned value from indirect address ===
-        // Format: [opcode][ra_rb][offset_32bit] where ra_rb = (ra | rb << 4)
-        if (opcode_is(opcode, Opcode::LoadIndU32)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            // DEBUG: Log instruction details
-
-            // Load base address from rb register into rax
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-
-            // DEBUG: Log loaded base address (need to save rax first)
-            a.mov(x86::rdi, x86::rax);  // Save rax to rdi
-            // We can't easily call fprintf here, so we'll skip runtime logging
-
-            // Add offset to get final address
-            a.add(x86::rax, offset);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 32-bit value from memory into eax (zero-extended to rax)
-            a.mov(x86::eax, x86::dword_ptr(x86::r12, x86::rax));
-            a.movsxd(x86::rax, x86::eax);
-
-            // Store to destination register ra
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndI32: Load 32-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI32)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 32-bit signed value (sign-extends to 64-bit)
-            a.movsxd(x86::rax, x86::dword_ptr(x86::r12, x86::rax));
-
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndU16: Load 16-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU16)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 16-bit unsigned value (zero-extended to 64-bit)
-            a.movzx(x86::eax, x86::word_ptr(x86::r12, x86::rax));
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndI16: Load 16-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI16)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 16-bit signed value (sign-extends to 64-bit)
-            a.movsx(x86::rax, x86::word_ptr(x86::r12, x86::rax));
-
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndU8: Load 8-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU8)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 8-bit unsigned value (zero-extended to 64-bit)
-            a.movzx(x86::eax, x86::byte_ptr(x86::r12, x86::rax));
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndI8: Load 8-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI8)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 8-bit signed value (sign-extends to 64-bit)
-            a.movsx(x86::rax, x86::byte_ptr(x86::r12, x86::rax));
-
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === LoadIndU64: Load 64-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU64)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, rb * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load 64-bit value
-            a.mov(x86::rax, x86::qword_ptr(x86::r12, x86::rax));
-
-            a.mov(x86::qword_ptr(x86::rbx, ra * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // === StoreIndU8: Store 8-bit value to indirect address ===
-        // Format: [opcode][src_dest][offset_32bit] where src_dest = (src | dest << 4)
-        if (opcode_is(opcode, Opcode::StoreIndU8)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            // Load base address from dest register into rax
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, dest * 8));
-
-            // Add offset
-            a.add(x86::rax, offset);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            // Load value from src register into cl (lower 8 bits)
-            a.mov(x86::rcx, x86::qword_ptr(x86::rbx, src * 8));
-
-            // Store 8-bit value to memory
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::cl);
-
-            goto next_instruction;
-        }
-
-        // === StoreIndU16: Store 16-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU16)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, dest * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            a.mov(x86::rcx, x86::qword_ptr(x86::rbx, src * 8));
-
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::cx);
-
-            goto next_instruction;
-        }
-
-        // === StoreIndU32: Store 32-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU32)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, dest * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            a.mov(x86::ecx, x86::qword_ptr(x86::rbx, src * 8));
-
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::ecx);
-
-            goto next_instruction;
-        }
-
-        // === StoreIndU64: Store 64-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU64)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.mov(x86::rax, x86::qword_ptr(x86::rbx, dest * 8));
-            a.add(x86::rax, offset);
-
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            a.mov(x86::ecx, x86::r13d);
-            a.cmp(x86::rax, x86::rcx);
-            a.jae(pagefaultLabel);
-
-            a.mov(x86::rcx, x86::qword_ptr(x86::rbx, src * 8));
-
-            x86::Mem mem(x86::r12, x86::rax, 0, 0);
-            a.mov(mem, x86::rcx);
 
             goto next_instruction;
         }
@@ -2424,34 +1660,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
 
             // Store to rd
             a.mov(x86::qword_ptr(x86::rbx, rd * 8), x86::rax);
-
-            goto next_instruction;
-        }
-
-        // StoreU64: Store 64-bit value from register to memory
-        if (opcode_is(opcode, Opcode::StoreU64)) {
-            // StoreU64: [opcode][reg_index][address_32bit] = 6 bytes
-            uint8_t srcReg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Load address into eax (zero-extends to rax automatically since eax is written)
-            // NOTE: mov to eax zero-extends to rax in x86_64
-            a.mov(x86::eax, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(x86::rax, 65536);
-            a.jb(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.cmp(x86::rax, x86::r13);  // Compare with full 64-bit memory_size
-            a.jae(pagefaultLabel);
-
-            // Load source value from register
-            a.mov(x86::rdx, x86::qword_ptr(x86::rbx, srcReg * 8));
-
-            // Store to memory [VM_MEMORY_PTR + address]
-            a.mov(x86::qword_ptr(x86::r12, x86::rax), x86::rdx);
 
             goto next_instruction;
         }

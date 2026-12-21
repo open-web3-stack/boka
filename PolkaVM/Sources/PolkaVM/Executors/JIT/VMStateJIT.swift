@@ -155,15 +155,17 @@ final class VMStateJIT: VMState, @unchecked Sendable {
     }
 
     func isMemoryReadable(address: some FixedWidthInteger, length: Int) -> Bool {
-        // Check if the memory range is valid for reading
         let addr = UInt32(truncatingIfNeeded: address)
-        return addr + UInt32(length) <= jitMemorySize
+        if length == 0 { return true }
+        guard length > 0, addr < jitMemorySize, length <= jitMemorySize - addr else { return false }
+        return standardMemory?.isReadable(address: addr, length: length) ?? true
     }
 
     func isMemoryWritable(address: some FixedWidthInteger, length: Int) -> Bool {
-        // Check if the memory range is valid for writing
         let addr = UInt32(truncatingIfNeeded: address)
-        return addr + UInt32(length) <= jitMemorySize
+        if length == 0 { return true }
+        guard length > 0, addr < jitMemorySize, length <= jitMemorySize - addr else { return false }
+        return standardMemory?.isWritable(address: addr, length: length) ?? true
     }
 
     func readMemory(address: some FixedWidthInteger) throws -> UInt8 {
@@ -176,6 +178,7 @@ final class VMStateJIT: VMState, @unchecked Sendable {
     }
 
     func readMemory(address: some FixedWidthInteger, length: Int) throws -> Data {
+        if length == 0 { return Data() }
         // Read multiple bytes from JIT memory into a Data object
         let addr = UInt32(truncatingIfNeeded: address)
         guard isMemoryReadable(address: addr, length: length) else {
@@ -206,6 +209,7 @@ final class VMStateJIT: VMState, @unchecked Sendable {
     }
 
     func writeMemory(address: some FixedWidthInteger, values: Data) throws {
+        if values.isEmpty { return }
         let addr = UInt32(truncatingIfNeeded: address)
         guard isMemoryWritable(address: addr, length: values.count) else {
             throw VMError.invalidInstructionMemoryAccess

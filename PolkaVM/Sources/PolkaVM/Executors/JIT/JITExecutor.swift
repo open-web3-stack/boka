@@ -106,12 +106,13 @@ final class JITExecutor {
         initialMemory: (any Memory)? = nil,
         memoryLayout: JITMemoryLayout? = nil,
     ) throws -> (ExitReason, MemoryAllocationInfo) {
+        if let memoryLayout, memoryLayout.mappedSize > jitMemorySize {
+            throw JITError.memoryAllocationFailed
+        }
         // Create a flat memory buffer for the JIT execution
         logger.debug("Setting up JIT execution environment")
 
-        // Prepare VM memory
-        // Use compact layout: allocate only what's needed, but use original addresses
-        // This means buffer[0xFF000000] actually needs to exist!
+        // Reserve the guest address range. Only pages touched by the VM need physical memory.
         let memoryBuffer: UnsafeMutablePointer<UInt8>
         let usesMmap: Bool
 
@@ -172,7 +173,7 @@ final class JITExecutor {
 
             // Copy zones using layout for efficient initialization
             var totalCopied = 0
-            for zone in layout.zones {
+            for zone in layout.zones where zone.size > 0 {
                 logger.debug("  Zone: base=0x\(String(zone.originalBase, radix: 16)), size=\(zone.size), dataCount=\(zone.data.count)")
 
                 let zoneBase = memoryBuffer.advanced(by: Int(zone.originalBase))

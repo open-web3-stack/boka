@@ -3,6 +3,7 @@
 
 #include "helper.hh"
 #include "jit_gas_costs.hh"
+#include "jit_memory.hh"
 #include "runtime_context_internal.hh"
 #include "jit_label_manager.hh"
 #include "jit_control_flow.hh"
@@ -269,7 +270,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         uint8_t opcode = codeBuffer[pc];
         const bool variableOpcode = is_variable_length_opcode(opcode);
 
-        if (variableOpcode && skipTable != nullptr && pc < skipTableSize) {
+        if (skipTable != nullptr && pc < skipTableSize) {
             uint32_t skip = skipTable[pc];
             if (pc + skip + 1 > codeSize) {
                 uint32_t maxSkip = codeSize - pc - 1;
@@ -888,59 +889,65 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         // Opcode 1 (Halt/Fallthrough) is handled as normal instruction - just continues execution
         // Per spec, executing past program end will hit implicit Trap instructions
 
-        // === StoreImmInd Instructions ===
-        // Format: [opcode][packed_rA_lX][immed_X][immed_Y]
-        if (opcode_is(opcode, Opcode::StoreImmIndU8) ||
-            opcode_is(opcode, Opcode::StoreImmIndU16) ||
-            opcode_is(opcode, Opcode::StoreImmIndU32) ||
-            opcode_is(opcode, Opcode::StoreImmIndU64)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
+        MemoryOp mem;
+        if (MemoryOp::decode(codeBuffer + pc, instrSize, mem)) {
+            // Address arithmetic wraps at 32 bits. The final byte must fit as well.
+            if (mem.indirect) {
+                a.ldr(w0, ptr(x19, mem.base * 8));
+                if (mem.offset != 0) {
+                    a.mov(w1, uint32_t(mem.offset));
+                    a.add(w0, w0, w1);
+                }
+            } else {
+                a.mov(w0, uint32_t(mem.offset));
             }
-
-            uint8_t packed = codeBuffer[pc + 1];
-            uint8_t base_reg = packed & 0x0F;
-            uint32_t l_X = clamp_imm_len((packed >> 4) & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            int64_t offset = decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize));
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load base address from register
-            a.ldr(a64::x0, a64::ptr(a64::x19, base_reg * 8));
-
-            // Add offset (truncate to 32-bit for parity with interpreter behavior)
-            a.mov(a64::w5, static_cast<uint32_t>(offset));
-            a.add(a64::x0, a64::x0, a64::x5);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
+            a.cmp(w0, 65536);
             a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
+            if (mem.width > 1) a.add(x1, x0, mem.width - 1);
+            a.cmp(mem.width > 1 ? x1 : x0, x21);
             a.b_hs(pagefaultLabel);
 
-            // Store immediate value
-            if (opcode_is(opcode, Opcode::StoreImmIndU8)) {
-                a.mov(a64::w1, static_cast<uint8_t>(value));
-                a.strb(a64::w1, a64::ptr(a64::x20, a64::x0));
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU16)) {
-                a.mov(a64::w1, static_cast<uint16_t>(value));
-                a.strh(a64::w1, a64::ptr(a64::x20, a64::x0));
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU32)) {
-                a.mov(a64::w1, static_cast<uint32_t>(value));
-                a.str(a64::w1, a64::ptr(a64::x20, a64::x0));
-            } else if (opcode_is(opcode, Opcode::StoreImmIndU64)) {
-                a.mov(a64::x1, static_cast<uint64_t>(value));
-                a.str(a64::x1, a64::ptr(a64::x20, a64::x0));
+            // Check one permission bit per touched 4 KiB page. x0 remains the guest address.
+            a.ldr(x2, ptr(x24, mem.load ? offsetof(JITHostFunctionTable, readMap) : offsetof(JITHostFunctionTable, writeMap)));
+            auto checkPage = [&](const Gp& address) {
+                a.lsr(x3, address, 15);
+                a.ldrb(w3, ptr(x2, x3));
+                a.ubfx(x4, address, 12, 3);
+                a.lsrv(w3, w3, w4);
+                // Test-and-branch has a 32 KiB reach. Keep its target local even for large services.
+                Label permitted = a.new_label();
+                a.tbnz(w3, 0, permitted);
+                a.b(pagefaultLabel);
+                a.bind(permitted);
+            };
+            checkPage(x0);
+            if (mem.width > 1) {
+                Label samePage = a.new_label();
+                a.eor(w3, w0, w1);
+                a.tbz(w3, 12, samePage);
+                checkPage(x1);
+                a.bind(samePage);
             }
 
+            const auto address = ptr(x20, x0);
+            if (mem.load) {
+                switch (mem.width) {
+                    case 1: if (mem.signExtend) a.ldrsb(x1, address); else a.ldrb(w1, address); break;
+                    case 2: if (mem.signExtend) a.ldrsh(x1, address); else a.ldrh(w1, address); break;
+                    case 4: if (mem.signExtend) a.ldrsw(x1, address); else a.ldr(w1, address); break;
+                    case 8: a.ldr(x1, address); break;
+                }
+                a.str(x1, ptr(x19, mem.reg * 8));
+            } else {
+                if (mem.immediate) a.mov(x1, int64_t(mem.value));
+                else a.ldr(x1, ptr(x19, mem.reg * 8));
+                switch (mem.width) {
+                    case 1: a.strb(w1, address); break;
+                    case 2: a.strh(w1, address); break;
+                    case 4: a.str(w1, address); break;
+                    case 8: a.str(x1, address); break;
+                }
+            }
             continue;
         }
 
@@ -970,244 +977,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             if (!jit_emitter_emit_basic_block_instructions(&a, "aarch64", codeBuffer, pc, pc + instrSize)) {
                 return 3; // Compilation error
             }
-
-            continue;
-        }
-
-        // === Load Instructions with Bounds Checking ===
-        // PVM Spec: addresses < 2^16 (65536) → panic, addresses >= memory_size → page fault
-        if (opcode_is(opcode, Opcode::LoadU8) ||
-            opcode_is(opcode, Opcode::LoadI8) ||
-            opcode_is(opcode, Opcode::LoadU16) ||
-            opcode_is(opcode, Opcode::LoadI16) ||
-            opcode_is(opcode, Opcode::LoadU32) ||
-            opcode_is(opcode, Opcode::LoadI32) ||
-            opcode_is(opcode, Opcode::LoadU64)) {
-            // Decode instruction: [opcode][dest_reg][address_32bit]
-            uint8_t dest_reg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Use direct address
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // If we get here, address is valid - inline the load instruction
-            // Load from memory into register, then store to VM register
-            if (opcode_is(opcode, Opcode::LoadU8)) {
-                a.ldrb(a64::w1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadI8)) {
-                a.ldrsb(a64::x1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadU16)) {
-                a.ldrh(a64::w1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadI16)) {
-                a.ldrsh(a64::x1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadU32)) {
-                a.ldr(a64::w1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadI32)) {
-                a.ldrsw(a64::x1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            } else if (opcode_is(opcode, Opcode::LoadU64)) {
-                a.ldr(a64::x1, a64::ptr(a64::x20, a64::x0));
-                a.str(a64::x1, a64::ptr(a64::x19, dest_reg * 8));
-            }
-
-            continue;
-        }
-
-        // === Store Instructions with Bounds Checking ===
-        // NOTE: StoreU8/16/32 use direct addressing: [opcode][reg][address_32bit]
-        // StoreU64 is handled separately below.
-        if (opcode_is(opcode, Opcode::StoreU8) ||
-            opcode_is(opcode, Opcode::StoreU16) ||
-            opcode_is(opcode, Opcode::StoreU32)) {
-            // Decode instruction: [opcode][src_reg][address_32bit]
-            uint8_t src_reg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Use direct address
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // If we get here, address is valid - inline the store instruction
-            // Load value from VM register, then store to memory
-            a.ldr(a64::x1, a64::ptr(a64::x19, src_reg * 8));  // Load source value
-
-            if (opcode_is(opcode, Opcode::StoreU8)) {
-                a.strb(a64::w1, a64::ptr(a64::x20, a64::x0));
-            } else if (opcode_is(opcode, Opcode::StoreU16)) {
-                a.strh(a64::w1, a64::ptr(a64::x20, a64::x0));
-            } else if (opcode_is(opcode, Opcode::StoreU32)) {
-                a.str(a64::w1, a64::ptr(a64::x20, a64::x0));
-            }
-
-            continue;
-        }
-
-        // === StoreImm Instructions with Bounds Checking ===
-        // PVM spec format: [opcode][len][immed_X][immed_Y]
-        if (opcode_is(opcode, Opcode::StoreImmU8)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into x0 for bounds checking
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic (use b.lo for unsigned <)
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault (use b.hs for unsigned >=)
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(a64::w8, static_cast<uint8_t>(value));
-            a.strb(a64::w8, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU16)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into x0 for bounds checking
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(a64::w8, static_cast<uint16_t>(value));
-            a.strh(a64::w8, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU32)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into x0 for bounds checking
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(a64::w8, static_cast<uint32_t>(value));
-            a.str(a64::w8, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::StoreImmU64)) {
-            if (instrSize < 2 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint8_t len_byte = codeBuffer[pc + 1];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (2 + l_X)) {
-                return 3;
-            }
-            uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-            uint64_t address = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2, l_X, static_cast<uint32_t>(codeSize))
-            );
-            uint64_t value = static_cast<uint64_t>(
-                decode_immediate_signed(codeBuffer, pc + 2 + l_X, l_Y, static_cast<uint32_t>(codeSize))
-            );
-
-            // Load address into x0 for bounds checking
-            a.mov(a64::x0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            // Store value to memory
-            a.mov(a64::x8, value);
-            a.str(a64::x8, a64::ptr(a64::x20, a64::x0));
 
             continue;
         }
@@ -1450,377 +1219,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             a.ldr(a64::x1, a64::ptr(a64::x19, rb * 8));
             a.orr(a64::x0, a64::x0, a64::x1);
             a.str(a64::x0, a64::ptr(a64::x19, rd * 8));
-
-            continue;
-        }
-
-        // StoreU64: Store 64-bit value from register to memory
-        if (opcode_is(opcode, Opcode::StoreU64)) {
-            // StoreU64: [opcode][reg_index][address_32bit] = 6 bytes
-            uint8_t srcReg = codeBuffer[pc + 1];
-            uint32_t address;
-            memcpy(&address, &codeBuffer[pc + 2], 4);
-
-            // Load address into x0 for bounds checking
-            a.mov(a64::w0, address);
-
-            // Bounds check: address < 65536 → panic
-            a.cmp(a64::w0, 65536);
-            a.b_lt(panicLabel);
-
-            // Runtime check: address >= memory_size → page fault
-            a.mov(a64::w1, a64::w21);  // Load memory_size into w1
-            a.cmp(a64::w0, a64::w1);
-            a.b_ge(pagefaultLabel);
-
-            // Load source value from register
-            a.ldr(a64::x1, a64::ptr(a64::x19, srcReg * 8));
-
-            // Store to memory [VM_MEMORY_PTR + address]
-            a.str(a64::x1, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        // === LoadIndU32: Load 32-bit unsigned value from indirect address ===
-        // Format: [opcode][ra_rb][offset_32bit] where ra_rb = (ra | rb << 4)
-        if (opcode_is(opcode, Opcode::LoadIndU32)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndI32: Load 32-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI32)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldrsw(a64::x1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndU16: Load 16-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU16)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldrh(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndI16: Load 16-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI16)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldrsh(a64::x1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndU8: Load 8-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU8)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldrb(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndI8: Load 8-bit signed value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndI8)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldrsb(a64::x1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === LoadIndU64: Load 64-bit unsigned value from indirect address ===
-        if (opcode_is(opcode, Opcode::LoadIndU64)) {
-            uint8_t ra_rb = codeBuffer[pc + 1];
-            uint8_t ra = (ra_rb >> 0) & 0x0F;
-            uint8_t rb = (ra_rb >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, rb * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::x1, a64::ptr(a64::x20, a64::x0));
-
-            a.str(a64::x1, a64::ptr(a64::x19, ra * 8));
-
-            continue;
-        }
-
-        // === StoreIndU8: Store 8-bit value to indirect address ===
-        // Format: [opcode][src_dest][offset_32bit] where src_dest = (src | dest << 4)
-        if (opcode_is(opcode, Opcode::StoreIndU8)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, dest * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::x1, a64::ptr(a64::x19, src * 8));
-
-            a.strb(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        // === StoreIndU16: Store 16-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU16)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, dest * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::x1, a64::ptr(a64::x19, src * 8));
-
-            a.strh(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        // === StoreIndU32: Store 32-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU32)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, dest * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::x1, a64::ptr(a64::x19, src * 8));
-
-            a.str(a64::w1, a64::ptr(a64::x20, a64::x0));
-
-            continue;
-        }
-
-        // === StoreIndU64: Store 64-bit value to indirect address ===
-        if (opcode_is(opcode, Opcode::StoreIndU64)) {
-            uint8_t src_dest = codeBuffer[pc + 1];
-            uint8_t src = (src_dest >> 0) & 0x0F;
-            uint8_t dest = (src_dest >> 4) & 0x0F;
-            uint32_t offset;
-            memcpy(&offset, &codeBuffer[pc + 2], 4);
-
-            a.ldr(a64::x0, a64::ptr(a64::x19, dest * 8));
-
-            if (offset >= -4095 && offset <= 4095) {
-                a.add(a64::x0, a64::x0, offset);
-            } else {
-                a.mov(a64::x5, offset);
-                a.add(a64::x0, a64::x0, a64::x5);
-            }
-
-            a.cmp(a64::x0, 65536);
-            a.b_lo(panicLabel);
-
-            a.mov(a64::w1, a64::w21);
-            a.cmp(a64::x0, a64::x1);
-            a.b_hs(pagefaultLabel);
-
-            a.ldr(a64::x1, a64::ptr(a64::x19, src * 8));
-
-            a.str(a64::x1, a64::ptr(a64::x20, a64::x0));
 
             continue;
         }

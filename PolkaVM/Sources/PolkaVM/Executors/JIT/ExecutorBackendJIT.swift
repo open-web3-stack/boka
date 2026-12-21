@@ -526,45 +526,10 @@ final class ExecutorBackendJIT {
                 )
             }
 
-            // CRITICAL FIX: Pass the extracted bytecode, not the raw blob!
-            // The blob contains headers (jump table count, encode size, code length, etc.)
-            // but the JIT compiler expects just the bytecode portion.
-
-            // MMAP SPARSE ALLOCATION: Use 4GB address space with mmap for efficient virtual memory usage
-            // With mmap(MAP_NORESERVE), we reserve 4GB of virtual address space without allocating physical memory.
-            // The OS only allocates physical pages for regions we actually write to.
-            let totalMemorySize: UInt32
-            let memoryLayout: JITMemoryLayout?
-
-            do {
-                // Create memory layout from StandardProgram for efficient zone initialization
-                // Use rebased layout for efficient memory usage
-                let layout = try JITMemoryLayout(standardProgram: standardProgram)
-                memoryLayout = layout
-
-                // CRITICAL: JIT must use pvmProgramInitStackBaseAddress to match interpreter memory layout
-                // The interpreter allows accesses up to this address (uses sparse memory model)
-                // Even if program zones don't reach this high, JIT needs same memory size for compatibility.
-                // NOTE: This hybrid approach uses compact layout for zone offsets but traditional
-                // layout for total memory size. A full transition to compact layout would require
-                // changing the interpreter's memory model, which is beyond the current scope.
-                totalMemorySize = UInt32(config.pvmProgramInitStackBaseAddress)
-
-                logger.debug("🔍 Using pvmProgramInitStackBaseAddress for memory size: 0x\(String(totalMemorySize, radix: 16))")
-
-                let actualUsage = layout.totalSize
-                let usageMB = Double(actualUsage) / (1024.0 * 1024.0)
-                let totalMB = Double(totalMemorySize) / (1024.0 * 1024.0)
-
-                logger.debug(
-                    "✅ Using interpreter-compatible layout: total=\(String(format: "%.2f", totalMB)) MB (data: \(String(format: "%.2f", usageMB)) MB)",
-                )
-            } catch {
-                // Fallback if layout creation fails
-                logger.error("Failed to create JITMemoryLayout: \(error)")
-                totalMemorySize = UInt32(config.pvmProgramInitStackBaseAddress)
-                memoryLayout = nil
-            }
+            // Native loads and stores use original guest addresses. The read-only input
+            // starts one zone above the stack, so include its page-aligned end in mmap.
+            let memoryLayout = try JITMemoryLayout(standardProgram: standardProgram)
+            let totalMemorySize = memoryLayout.mappedSize
 
             // Safely unwrap programCode with proper error handling
             guard let programCode = context.currentProgramCode else {
@@ -861,7 +826,7 @@ final class ExecutorBackendJIT {
                         // - Read-only zone: readable but not writable
                         // - Heap zone: readable and writable
                         // - Stack zone: readable and writable
-                        // - Argument zone: readable and writable
+                        // - Argument zone: read-only
                         for zone in stdMem.allZones {
                             let zoneStartPage = zone.startAddress / pageSize
                             // Fixed: Use (endAddress - 1) to handle page-aligned zones correctly
@@ -874,9 +839,7 @@ final class ExecutorBackendJIT {
                             }
                         }
 
-                        // Initialize writeMap - heap, stack, argument zones are writable
-                        // Read-only zone is NOT writable
-                        for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo, stdMem.argumentZoneInfo] {
+                        for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo] {
                             let zoneStartPage = zone.startAddress / pageSize
                             // Fixed: Use (endAddress - 1) to handle page-aligned zones correctly
                             let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
@@ -951,7 +914,7 @@ final class ExecutorBackendJIT {
                     // - Read-only zone: readable but not writable
                     // - Heap zone: readable and writable
                     // - Stack zone: readable and writable
-                    // - Argument zone: readable and writable
+                    // - Argument zone: read-only
                     for zone in stdMem.allZones {
                         let zoneStartPage = zone.startAddress / pageSize
                         let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
@@ -963,9 +926,7 @@ final class ExecutorBackendJIT {
                         }
                     }
 
-                    // Initialize writeMap - heap, stack, argument zones are writable
-                    // Read-only zone is NOT writable
-                    for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo, stdMem.argumentZoneInfo] {
+                    for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo] {
                         let zoneStartPage = zone.startAddress / pageSize
                         let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
 
