@@ -30,7 +30,9 @@ public:
         const uint32_t* skipTable,
         uint32_t skipTableSize,
         const uint8_t* bitmask,
-        uint32_t entryPC
+        uint32_t entryPC,
+        const uint32_t* targets,
+        size_t targetCount
     );
 
     /**

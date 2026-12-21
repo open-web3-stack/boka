@@ -233,6 +233,9 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     const uint64_t* _Nonnull blockGasCosts,
     const uint32_t* _Nullable blockStarts,
     size_t blockStartCount,
+    const uint32_t* _Nullable targets,
+    size_t targetCount,
+    uint32_t alignment,
     void* _Nullable * _Nonnull funcOut)
 {
     auto* ctx = static_cast<RuntimeContext*>(context);
@@ -357,73 +360,14 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     Label unsupportedLabel = a.new_label();// Unsupported instruction - exit to interpreter - w0 = 2
     Label epilogueLabel = a.new_label();   // Epilogue (restore registers and return)
 
-    // === PRE-PASS: Identify all jump targets ===
-    // This is necessary to handle backward jumps (loops)
-    uint32_t pc = 0;
-    while (pc < codeSize) {
-        uint8_t opcode = codeBuffer[pc];
-        uint32_t instrSize = getInstrSize(pc);  // Now handles fixed-size correctly
-
-        if (instrSize == 0) {
-            // Unknown opcode - skip and treat as data
-            // This can happen when the bitmask marks data as an instruction boundary
-            fprintf(stderr, "[JIT ARM64] Unknown opcode at PC %u, treating as data\n", pc);
-            pc++;
-            continue;
-        }
-
-        // Mark jump targets for all control flow instructions
-        // This is necessary to handle backward jumps (loops) correctly
-        // IMPORTANT: Only validate known jump/branch opcodes - don't use size-based heuristics
-        // because size-based detection can misidentify data as code
-        bool isJumpInstruction = opcode_is(opcode, Opcode::Jump) ||
-                                  opcode_is(opcode, Opcode::LoadImmJump) ||
-                                  opcode_is(opcode, Opcode::LoadImmJumpInd);
-
-        bool isBranchInstruction = opcode_is(opcode, Opcode::BranchEq) ||
-                                   opcode_is(opcode, Opcode::BranchNe) ||
-                                   opcode_is(opcode, Opcode::BranchLtU) ||
-                                   opcode_is(opcode, Opcode::BranchLtS) ||
-                                   opcode_is(opcode, Opcode::BranchGeU) ||
-                                   opcode_is(opcode, Opcode::BranchGeS) ||
-                                   opcode_is(opcode, Opcode::BranchEqImm) ||
-                                   opcode_is(opcode, Opcode::BranchNeImm) ||
-                                   opcode_is(opcode, Opcode::BranchLtUImm) ||
-                                   opcode_is(opcode, Opcode::BranchLeUImm) ||
-                                   opcode_is(opcode, Opcode::BranchGeUImm) ||
-                                   opcode_is(opcode, Opcode::BranchGtUImm) ||
-                                   opcode_is(opcode, Opcode::BranchLtSImm) ||
-                                   opcode_is(opcode, Opcode::BranchLeSImm) ||
-                                   opcode_is(opcode, Opcode::BranchGeSImm) ||
-                                   opcode_is(opcode, Opcode::BranchGtSImm);
-
-        if (isJumpInstruction || isBranchInstruction) {
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-            {
-                // This is a branch/jump instruction (not a fallthrough)
-                // VALIDATE: Check if target is at an instruction boundary
-                if (targetPC >= codeSize) {
-                    // Invalid jump target - skip this instruction and continue
-                    pc += instrSize;
-                    continue;
-                }
-                if (bitmask && !isInstructionBoundary(targetPC)) {
-                    // Invalid jump target - skip this instruction and continue
-                    pc += instrSize;
-                    continue;
-                }
-                labelManager.markJumpTarget(targetPC);
-            }
-        }
-
-        // Advance to next instruction
-        pc += instrSize;
-    }
+    Label dynamicJump = a.new_label();
+    Label jumpTable = a.new_label();
+    if (!alignment || (alignment & (alignment - 1))) return 3;
 
     // === BUILD CONTROL FLOW GRAPH ===
     // Compile code reachable from this invocation's entry point.
     ControlFlowGraph cfg;
-    cfg.build(codeBuffer, codeSize, skipTable, skipTableSize, bitmask, initialPC);
+    cfg.build(codeBuffer, codeSize, skipTable, skipTableSize, bitmask, initialPC, targets, targetCount);
 
     fprintf(stderr, "[JIT ARM64 CFG] Found %zu reachable PCs out of %zu total PCs\n",
             cfg.getReachablePCs().size(), static_cast<size_t>(codeSize));
@@ -488,7 +432,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         if (opcode_is(opcode, Opcode::Jump)) {
             uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
 
-            if (targetPC >= codeSize || !labelManager.isJumpTarget(targetPC)) {
+            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
                 a.b(panicLabel);
                 continue;
             }
@@ -504,7 +448,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
             uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
 
-            if (targetPC >= codeSize || !labelManager.isJumpTarget(targetPC)) {
+            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
                 a.b(panicLabel);
                 continue;
             }
@@ -521,7 +465,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
             uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
 
-            if (targetPC >= codeSize || !labelManager.isJumpTarget(targetPC)) {
+            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
                 a.b(panicLabel);
                 continue;
             }
@@ -583,7 +527,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
 
             uint32_t targetPC = pc + uint32_t(int32_t(jumpOffset));  // Offset is relative
 
-            if (!gasCosts.at(targetPC) || !labelManager.isJumpTarget(targetPC)) {
+            if (!gasCosts.at(targetPC) || !cfg.isJumpTarget(targetPC)) {
                 jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, uint32_t(immediate), panicLabel);
                 continue;
             }
@@ -594,242 +538,27 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             continue;
         }
 
-        if (opcode_is(opcode, Opcode::JumpInd)) {
-            // JumpInd: [opcode][reg_index] - jump to address stored in register
-            uint8_t ptr_reg = codeBuffer[pc + 1];
-
-            // Load target address from register
-            a.ldr(a64::w0, a64::ptr(a64::x19, ptr_reg * 8));
-
-            // Special case: check for halt address (0xFFFF0000)
-            // This is the djumpHaltAddress constant from Instructions+Helpers.swift
-            a.mov(a64::w1, 0xFFFF0000);
-            a.cmp(a64::w0, a64::w1);
-            a.b_eq(exitLabel);  // Jump to halt exit
-
-            // Check if jump table is available
-            a.ldr(a64::x1, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableData)));
-            a.cbz(a64::x1, unsupportedLabel);  // No jump table, fall back to interpreter
-
-            // Load jump table parameters
-            a.ldr(a64::w2, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, alignmentFactor)));
-            a.ldr(a64::w3, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableEntrySize)));
-            a.ldr(a64::w4, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableEntriesCount)));
-
-            // Validate target != 0
-            a.cbz(a64::w0, pagefaultLabel);  // Invalid target (0)
-
-            // Validate target alignment
-            // Calculate entry index: (target / alignmentFactor) - 1
-            a.udiv(a64::w5, a64::w0, a64::w2);  // w5 = target / alignmentFactor
-            a.msub(a64::w6, a64::w5, a64::w2, a64::w0);  // w6 = remainder = target - (w5 * w2)
-            a.cbnz(a64::w6, pagefaultLabel);  // Remainder != 0, not aligned, invalid jump
-
-            // Decrement to get entry index
-            a.sub(a64::w5, a64::w5, 1);
-
-            // Check if entry index is within bounds
-            a.cmp(a64::w5, a64::w4);
-            a.b_hs(pagefaultLabel);  // Index >= entriesCount, invalid jump
-
-            // Calculate byte offset: entryIndex * entrySize
-            a.mul(a64::w6, a64::w5, a64::w3);  // w6 = entryIndex * entrySize
-
-            // Load jump table data pointer
-            a.ldr(a64::x7, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableData)));
-
-            // Read entry based on entrySize
-            // For now, support entry sizes 1, 2, 3, 4
-            Label entrySize1 = a.new_label();
-            Label entrySize2 = a.new_label();
-            Label entrySize3 = a.new_label();
-            Label entrySize4 = a.new_label();
-            Label readDone = a.new_label();
-
-            a.cmp(a64::w3, 1);
-            a.b_eq(entrySize1);
-            a.cmp(a64::w3, 2);
-            a.b_eq(entrySize2);
-            a.cmp(a64::w3, 3);
-            a.b_eq(entrySize3);
-            a.cmp(a64::w3, 4);
-            a.b_eq(entrySize4);
-            // Invalid entry size, fall back to interpreter
-            a.b(unsupportedLabel);
-
-            // Entry size 1: Read UInt8
-            a.bind(entrySize1);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrb(a64::w0, a64::ptr(a64::x8));  // Load byte
-            a.b(readDone);
-
-            // Entry size 2: Read UInt16
-            a.bind(entrySize2);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrh(a64::w0, a64::ptr(a64::x8));  // Load halfword
-            a.b(readDone);
-
-            // Entry size 3: Read UInt24
-            a.bind(entrySize3);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrb(a64::w0, a64::ptr(a64::x8));  // Load byte at offset 0
-            a.ldrh(a64::w1, a64::ptr(a64::x8, 1));  // Load halfword at offset 1
-            a.bfi(a64::w0, a64::w1, 8, 16);  // Insert w1 into w0 at bit 8
-            a.b(readDone);
-
-            // Entry size 4: Read UInt32
-            a.bind(entrySize4);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldr(a64::w0, a64::ptr(a64::x8));  // Load word
-            a.b(readDone);
-
-            a.bind(readDone);
-
-            // Update PC with the looked-up address
-            a.mov(a64::w23, a64::w0);
-
-            // Jump to the new PC
-            // First, check if the new PC is within valid range
-            a.cmp(a64::w0, codeSize);
-            a.b_hs(pagefaultLabel);  // PC out of bounds
-
-            // For now, fall back to interpreter with the updated PC
-            // This is safe because the jump table lookup validated the target
-            a.mov(a64::w0, 2);  // Exit code 2 = exit to interpreter with updated PC
-            a.b(epilogueLabel);
-
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::LoadImmJumpInd)) {
-            // LoadImmJumpInd: [opcode][packed_ra_rb][len][immed_X][immed_Y]
-            if (instrSize < 3 || pc + instrSize > codeSize) {
-                return 3;
+        if (opcode == 50 || opcode == 180) {
+            const bool load = opcode == 180;
+            const unsigned prefix = load ? 3 : 2;
+            if (instrSize < prefix) return 3;
+            const unsigned packed = codeBuffer[pc + 1];
+            const unsigned src = std::min(load ? packed >> 4 : packed & 15, 12u);
+            const unsigned len = load ? std::min(codeBuffer[pc + 2] & 7, 4) : 0;
+            if (prefix + len > instrSize) return 3;
+            const auto* args = codeBuffer + pc + prefix;
+            const auto offset = signedImmediate(args + len, instrSize - prefix - len);
+            // Read the target before writing the destination, which can alias it.
+            a.ldr(w0, ptr(x19, src * 8));
+            if (offset) {
+                a.mov(w1, uint32_t(offset));
+                a.add(w0, w0, w1);
             }
-
-            uint8_t packed_regs = codeBuffer[pc + 1];
-            uint8_t dest_reg = packed_regs & 0x0F;  // bits 0-3
-            uint8_t base_reg = (packed_regs >> 4) & 0x0F;  // bits 4-7
-
-            uint8_t len_byte = codeBuffer[pc + 2];
-            uint32_t l_X = clamp_imm_len(len_byte & 0x07);
-            if (instrSize < (3 + l_X)) {
-                return 3;
+            if (load) {
+                a.mov(w1, uint32_t(signedImmediate(args, len)));
+                a.str(x1, ptr(x19, std::min(packed & 15, 12u) * 8));
             }
-            uint32_t l_Y = second_immediate_len(instrSize, 3, l_X);
-            int64_t value = decode_immediate_signed(codeBuffer, pc + 3, l_X, static_cast<uint32_t>(codeSize));
-            int64_t offset = decode_immediate_signed(codeBuffer, pc + 3 + l_X, l_Y, static_cast<uint32_t>(codeSize));
-
-            // Load immediate value into dest register
-            a.mov(a64::x0, static_cast<uint64_t>(value));
-            a.str(a64::x0, a64::ptr(a64::x19, dest_reg * 8));
-
-            // Load base register value (64-bit, not 32-bit, for halt address check)
-            a.ldr(a64::x0, a64::ptr(a64::x19, base_reg * 8));
-
-            // Calculate target = base + offset
-            a.mov(a64::w8, static_cast<uint32_t>(offset));
-            a.add(a64::w0, a64::w0, a64::w8);
-
-            // Check for halt address (0xFFFF0000)
-            // This is the djumpHaltAddress constant from Instructions+Helpers.swift
-            // IMPORTANT: Must compare full 64-bit value to match halt address
-            // Load into register to ensure 64-bit comparison (not sign-extended)
-            a.mov(a64::x1, uint64_t(0xFFFF0000));
-            a.cmp(a64::x0, a64::x1);
-            a.b_eq(exitLabel);  // Jump to halt exit
-
-            // Check if jump table is available
-            a.ldr(a64::x1, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableData)));
-            a.cbz(a64::x1, unsupportedLabel);  // No jump table, fall back to interpreter
-
-            // Load jump table parameters
-            a.ldr(a64::w2, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, alignmentFactor)));
-            a.ldr(a64::w3, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableEntrySize)));
-            a.ldr(a64::w4, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableEntriesCount)));
-
-            // Validate target != 0 (check full 64-bit x0, not just w0)
-            a.cbz(a64::x0, pagefaultLabel);  // Invalid target (0)
-
-            // Validate target alignment (using lower 32 bits w0 for calculation)
-            // Calculate entry index: (target / alignmentFactor) - 1
-            a.udiv(a64::w5, a64::w0, a64::w2);  // w5 = target / alignmentFactor
-            a.msub(a64::w6, a64::w5, a64::w2, a64::w0);  // w6 = remainder = target - (w5 * w2)
-            a.cbnz(a64::w6, pagefaultLabel);  // Remainder != 0, not aligned, invalid jump
-
-            // Decrement to get entry index
-            a.sub(a64::w5, a64::w5, 1);
-
-            // Check if entry index is within bounds
-            a.cmp(a64::w5, a64::w4);
-            a.b_hs(pagefaultLabel);  // Index >= entriesCount, invalid jump
-
-            // Calculate byte offset: entryIndex * entrySize
-            a.mul(a64::w6, a64::w5, a64::w3);  // w6 = entryIndex * entrySize
-
-            // Load jump table data pointer
-            a.ldr(a64::x7, a64::ptr(a64::x24, offsetof(JITHostFunctionTable, jumpTableData)));
-
-            // Read entry based on entrySize
-            // For now, support entry sizes 1, 2, 3, 4
-            Label entrySize1 = a.new_label();
-            Label entrySize2 = a.new_label();
-            Label entrySize3 = a.new_label();
-            Label entrySize4 = a.new_label();
-            Label readDone = a.new_label();
-
-            a.cmp(a64::w3, 1);
-            a.b_eq(entrySize1);
-            a.cmp(a64::w3, 2);
-            a.b_eq(entrySize2);
-            a.cmp(a64::w3, 3);
-            a.b_eq(entrySize3);
-            a.cmp(a64::w3, 4);
-            a.b_eq(entrySize4);
-            // Invalid entry size, fall back to interpreter
-            a.b(unsupportedLabel);
-
-            // Entry size 1: Read UInt8
-            a.bind(entrySize1);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrb(a64::w0, a64::ptr(a64::x8));  // Load byte
-            a.b(readDone);
-
-            // Entry size 2: Read UInt16
-            a.bind(entrySize2);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrh(a64::w0, a64::ptr(a64::x8));  // Load halfword
-            a.b(readDone);
-
-            // Entry size 3: Read UInt24
-            a.bind(entrySize3);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldrb(a64::w0, a64::ptr(a64::x8));  // Load byte at offset 0
-            a.ldrh(a64::w1, a64::ptr(a64::x8, 1));  // Load halfword at offset 1
-            a.bfi(a64::w0, a64::w1, 8, 16);  // Insert w1 into w0 at bit 8
-            a.b(readDone);
-
-            // Entry size 4: Read UInt32
-            a.bind(entrySize4);
-            a.add(a64::x8, a64::x7, a64::x6);  // Calculate address: base + offset
-            a.ldr(a64::w0, a64::ptr(a64::x8));  // Load word
-            a.b(readDone);
-
-            a.bind(readDone);
-
-            // Update PC with the looked-up address
-            a.mov(a64::w23, a64::w0);
-
-            // Jump to the new PC
-            // First, check if the new PC is within valid range
-            a.cmp(a64::w0, codeSize);
-            a.b_hs(pagefaultLabel);  // PC out of bounds
-
-            // For now, fall back to interpreter with the updated PC
-            // This is safe because the jump table lookup validated the target
-            a.mov(a64::w0, 2);  // Exit code 2 = exit to interpreter with updated PC
-            a.b(epilogueLabel);
-
+            a.b(dynamicJump);
             continue;
         }
 
@@ -1252,6 +981,36 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     a.ldp(x19, x20, ptr(a64::sp, 0));
     a.add(a64::sp, a64::sp, 16 * 10);
     a.ret(x30);
+
+    // Use one relative native offset per PVM jump-table entry. Invalid entries
+    // point at the panic path and cannot select the middle of a basic block.
+    a.bind(dynamicJump);
+    a.mov(w1, 0xffff0000u);
+    a.cmp(w0, w1);
+    a.b_eq(exitLabel);
+    if (targetCount) {
+        if (alignment > 1) {
+            a.tst(w0, alignment - 1);
+            a.b_ne(panicLabel);
+            a.lsr(w0, w0, __builtin_ctz(alignment));
+        }
+        a.sub(w0, w0, 1);
+        a.mov(w1, uint32_t(targetCount));
+        a.cmp(w0, w1);
+        a.b_hs(panicLabel);
+        a.adr(x1, jumpTable);
+        a.lsl(x0, x0, 2);
+        a.ldrsw(x0, ptr(x1, x0));
+        a.add(x0, x1, x0);
+        a.br(x0);
+    } else {
+        a.b(panicLabel);
+    }
+    a.bind(jumpTable);
+    for (size_t i = 0; i < targetCount; ++i) {
+        const Label target = labelManager.isLabelDefined(targets[i]) ? labelManager.getLabel(targets[i]) : panicLabel;
+        if (a.embed_label_delta(target, jumpTable, 4) != kErrorOk) return 3;
+    }
 
     // Generate the function code
     Error addErr = ctx->runtime->add(funcOut, &code);

@@ -45,7 +45,9 @@ void ControlFlowGraph::build(
     const uint32_t* skipTable,
     uint32_t skipTableSize,
     const uint8_t* bitmask,
-    uint32_t entryPC
+    uint32_t entryPC,
+    const uint32_t* targets,
+    size_t targetCount
 ) {
     clear();
 
@@ -59,6 +61,9 @@ void ControlFlowGraph::build(
     // Start CFG analysis from entry point (usually PC=0)
     std::queue<uint32_t> worklist;
     worklist.push(entryPC);
+    for (size_t i = 0; i < targetCount; ++i) {
+        if (targets[i] < codeSize && jumpTargets.insert(targets[i]).second) worklist.push(targets[i]);
+    }
 
     while (!worklist.empty()) {
         uint32_t pc = worklist.front();
@@ -82,7 +87,6 @@ void ControlFlowGraph::build(
 
         // Mark as reachable
         reachablePCs.insert(pc);
-        fprintf(stderr, "[CFG] Marking PC %u as reachable (opcode=0x%02x)\n", pc, codeBuffer[pc]);
 
         // Process instruction and add successors
         processInstruction(pc, worklist);
@@ -93,7 +97,6 @@ void ControlFlowGraph::processInstruction(uint32_t pc, std::queue<uint32_t>& wor
     uint8_t opcode = codeBuffer[pc];
     uint32_t instrSize = getInstrSize(pc);
 
-    fprintf(stderr, "[CFG] Processing PC %u (opcode=0x%02x), instrSize=%u\n", pc, opcode, instrSize);
 
     if (instrSize == 0) {
         // Invalid opcode, stop CFG traversal here
@@ -102,6 +105,8 @@ void ControlFlowGraph::processInstruction(uint32_t pc, std::queue<uint32_t>& wor
     }
 
     // Check if this is a jump/branch instruction
+    // Register jumps can only reach the table entries seeded by build(), or halt.
+    if (opcode_is(opcode, Opcode::JumpInd) || opcode_is(opcode, Opcode::LoadImmJumpInd)) return;
     if (isJump(opcode)) {
         uint32_t targetPC = getJumpTarget(pc, instrSize);
 
@@ -117,10 +122,8 @@ void ControlFlowGraph::processInstruction(uint32_t pc, std::queue<uint32_t>& wor
         // For conditional branches (Branch*), add fallthrough
         if (!isTerminator(opcode)) {
             uint32_t nextPC = pc + instrSize;
-            fprintf(stderr, "[CFG] Jump instruction at PC %u, nextPC=%u\n", pc, nextPC);
             if (nextPC < codeSize && !reachablePCs.contains(nextPC)) {
                 worklist.push(nextPC);
-                fprintf(stderr, "[CFG] Adding nextPC %u to worklist (fallthrough from jump)\n", nextPC);
             }
         }
     } else {
@@ -132,7 +135,6 @@ void ControlFlowGraph::processInstruction(uint32_t pc, std::queue<uint32_t>& wor
             if (nextPC < codeSize) {
                 if (!reachablePCs.contains(nextPC)) {
                     worklist.push(nextPC);
-                    fprintf(stderr, "[CFG] Adding nextPC %u to worklist (fallthrough)\n", nextPC);
                 }
             }
         }

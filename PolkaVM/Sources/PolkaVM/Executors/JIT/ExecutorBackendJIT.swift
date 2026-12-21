@@ -512,18 +512,13 @@ final class ExecutorBackendJIT {
                 // This is CRITICAL for instructions like LoadImmJump, BranchImm, etc.
                 let skipTable = programCode.skipValues
 
-                // Extract bitmask for branch validation
-                // This ensures JIT only jumps to valid instruction boundaries
-                let bitmask = programCode.bitmask
-
                 let funcPtr = try jitCompiler.compile(
-                    blob: bytecode,
+                    program: programCode,
                     initialPC: pc,
                     config: config,
                     targetArchitecture: targetArchitecture,
                     jitMemorySize: totalMemorySize,
                     skipTable: skipTable,
-                    bitmask: bitmask,
                     blockGasCosts: JITGasCosts(program: programCode),
                 )
 

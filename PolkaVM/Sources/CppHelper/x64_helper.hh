@@ -51,4 +51,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     const uint64_t* _Nonnull blockGasCosts,
     const uint32_t* _Nullable blockStarts,
     size_t blockStartCount,
+    const uint32_t* _Nullable targets,
+    size_t targetCount,
+    uint32_t alignment,
     void* _Nullable * _Nonnull funcOut);

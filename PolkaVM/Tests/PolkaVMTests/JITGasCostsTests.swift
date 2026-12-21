@@ -46,9 +46,9 @@ struct JITGasCostsTests {
             let compiler = JITCompiler()
             defer { withExtendedLifetime(compiler) {} }
             let function = try compiler.compile(
-                blob: program.code, initialPC: pc, config: DefaultPvmConfig(),
+                program: program, initialPC: pc, config: DefaultPvmConfig(),
                 targetArchitecture: JITPlatform.getCurrentTargetArchitecture(), jitMemorySize: 4096,
-                skipTable: skips, bitmask: program.bitmask,
+                skipTable: skips,
                 blockGasCosts: JITGasCosts(program: program, representation: representation),
             )
             var registers = Registers()

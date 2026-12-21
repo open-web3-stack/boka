@@ -25,6 +25,23 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test(arguments: [0, 1, 2, 4, 6])
+    func dynamicJumpTable(_ address: UInt8) async {
+        // load_imm r2, address, jump_ind r2, jump_ind r0. Only the first entry is a block start.
+        let code = Data([2, 1, 7, 5, 1, 51, 2, address, 50, 2, 50, 0, 0x29])
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code)
+        func run(_ mode: ExecutionMode) async -> (ExitReason, Gas, Data?) {
+            await invokePVM(config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                            gas: Gas(1000), argumentData: Data([42]), ctx: nil)
+        }
+        let reference = await run([])
+        let result = await run(.jit)
+        #expect((reference.0 == .halt) == (address == 2))
+        #expect(result.0 == reference.0)
+        #expect(result.1 == reference.1)
+        #expect(result.2 == reference.2)
+    }
+
     @Test func hostCallResumesWithGuestRegistersAndGas() async {
         struct Context: InvocationContext {
             var context: Void = ()
