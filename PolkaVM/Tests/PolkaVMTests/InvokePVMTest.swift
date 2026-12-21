@@ -25,6 +25,26 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test func overdrawnHostCallUsesEntireBudget() async {
+        struct Context: InvocationContext {
+            var context: Void = ()
+
+            func dispatch(index _: UInt32, state: VMState) async -> ExecOutcome {
+                state.consumeGas(Gas(1001))
+                #expect(state.getGas() < GasInt(0))
+                return .exit(.outOfGas)
+            }
+        }
+
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data([0, 0, 4, 10, 7, 50, 0, 5]))
+        for mode in [ExecutionMode(), .jit] {
+            let (exit, used, _) = await invokePVM(config: DefaultPvmConfig(), executionMode: mode, blob: blob,
+                                                pc: 0, gas: Gas(1000), argumentData: nil, ctx: Context())
+            #expect(exit == .outOfGas)
+            #expect(used == Gas(1000))
+        }
+    }
+
     @Test func unaffordableBlockPreservesRemainingGas() async throws {
         // fallthrough, jump_ind r0. Leave one unit after the first block.
         let code = Data([0, 0, 3, 1, 50, 0, 3])

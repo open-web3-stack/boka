@@ -667,6 +667,8 @@ final class ExecutorBackendJIT {
                         case .halt:
                             return JITHostCallError.hostRequestedHalt.rawValue
                         case .outOfGas:
+                            // Host charges can overdraw the signed counter. Ψ_M caps usage at the budget.
+                            if vmState.getGas() < GasInt(0) { guestGasPtr.pointee = 0 }
                             return JITHostCallError.gasExhausted.rawValue
                         case let .hostCall(nestedIndex):
                             logger.error("Nested host calls not supported: \(nestedIndex)")
