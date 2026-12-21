@@ -911,14 +911,8 @@ final class ExecutorBackendJIT {
             context.jitHostFunctionTablePtr.pointee.jumpTableEntriesCount = 0
             context.jitHostFunctionTablePtr.pointee.alignmentFactor = 0
 
-            // Calculate gas used (handle saturating Gas type correctly)
-            let gasUsed: Gas = if exitReason == .outOfGas {
-                // When out of gas, all remaining gas was used
-                gas
-            } else {
-                // Normal execution: subtract remaining from initial
-                gas - currentGas
-            }
+            // A block that cannot be paid for leaves the gas counter unchanged.
+            let gasUsed = gas - currentGas
 
             // Get output data from JIT memory (only on halt, following invokePVM pattern)
             let outputData: Data?

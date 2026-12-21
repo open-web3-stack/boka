@@ -25,6 +25,19 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test func unaffordableBlockPreservesRemainingGas() async throws {
+        // fallthrough, jump_ind r0. Leave one unit after the first block.
+        let code = Data([0, 0, 3, 1, 50, 0, 3])
+        let first = try ProgramCode(code).getBlockGasCosts(pc: 0)
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code)
+        for mode in [ExecutionMode(), .jit] {
+            let (exit, used, _) = await invokePVM(config: DefaultPvmConfig(), executionMode: mode, blob: blob,
+                                                pc: 0, gas: first + Gas(1), argumentData: nil, ctx: nil)
+            #expect(exit == .outOfGas)
+            #expect(used == first)
+        }
+    }
+
     @Test(arguments: [0, 1, 2, 4, 6])
     func dynamicJumpTable(_ address: UInt8) async {
         // load_imm r2, address, jump_ind r2, jump_ind r0. Only the first entry is a block start.
