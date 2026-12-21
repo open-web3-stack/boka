@@ -1040,26 +1040,18 @@ final class ExecutorBackendJIT {
             let outputData: Data?
             switch exitReason {
             case .halt:
-                // Read output address and length from registers r7 and r8
-                let outputAddr = UInt32(truncatingIfNeeded: registers[Registers.Index(raw: 7)])
-                let outputLen = UInt32(truncatingIfNeeded: registers[Registers.Index(raw: 8)])
-
-                // Validate and read from JIT memory (prevent integer overflow)
-                if outputLen == 0 {
-                    // Empty output is valid
-                    outputData = Data()
-                } else if UInt64(outputAddr) + UInt64(outputLen) <= UInt64(totalMemorySize) {
-                    outputData = Data(bytes: memoryBuffer.advanced(by: Int(outputAddr)), count: Int(outputLen))
+                // Ψ_M returns an empty blob on halt if any part of the range is unreadable.
+                let address = registers[Registers.Index(raw: 7)]
+                let length = registers[Registers.Index(raw: 8)]
+                if length > 0, address < totalMemorySize, length <= UInt64(totalMemorySize) - address,
+                   let readMap = context.readMapBitmap
+                {
+                    let pageSize = config.pvmMemoryPageSize
+                    let pages = Int(address) / pageSize ... Int(address + length - 1) / pageSize
+                    let readable = pages.allSatisfy { readMap[$0 / 8] & (1 << ($0 % 8)) != 0 }
+                    outputData = readable ? Data(bytes: memoryBuffer.advanced(by: Int(address)), count: Int(length)) : Data()
                 } else {
-                    // Invalid memory access - treat as panic to signal the error
-                    logger.error("Invalid output memory range: addr=\(outputAddr), len=\(outputLen), memorySize=\(totalMemorySize)")
-                    return VMExecutionResult(
-                        exitReason: .panic(.jitMemoryError),
-                        gasUsed: gasUsed,
-                        outputData: nil,
-                        finalRegisters: Registers(),
-                        finalPC: 0,
-                    )
+                    outputData = Data()
                 }
             default:
                 outputData = nil

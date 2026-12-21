@@ -105,30 +105,25 @@ extension Guaranteeing {
         return keys
     }
 
-    private func pipelinedWorkReportHashes(recentWorkPackageHashes: Set<Data32>) -> Set<Data32> {
-        var hashes = recentWorkPackageHashes
-
-        for history in accumulationHistory {
-            hashes.formUnion(history.array)
-        }
-        for queue in accumulationQueue {
-            for item in queue {
-                hashes.formUnion(item.workReport.refinementContext.prerequisiteWorkPackages)
-            }
-        }
-        for report in availabilityAssignments {
-            if let report {
-                hashes.formUnion(report.workReport.refinementContext.prerequisiteWorkPackages)
-            }
-        }
-
-        return hashes
-    }
-
     public func validateGuarantees(
         config: ProtocolConfigRef,
         extrinsic: ExtrinsicGuarantees,
     ) async throws(GuaranteeingError) {
+        guard !extrinsic.guarantees.isEmpty else { return }
+        // Check package identities in the prior state, before assurances and accumulation
+        // can clear pending reports or rotate the queue and history.
+        let incoming = Set(extrinsic.guarantees.lazy.map { $0.workReport.packageSpecification.workPackageHash })
+        guard recentHistory.items.allSatisfy({ incoming.isDisjoint(with: $0.lookup.keys) }),
+              accumulationHistory.allSatisfy({ incoming.isDisjoint(with: $0.array) }),
+              !accumulationQueue.joined().contains(where: { incoming.contains($0.workReport.packageSpecification.workPackageHash) }),
+              !availabilityAssignments.contains(where: { entry in
+                  guard let entry else { return false }
+                  return incoming.contains(entry.workReport.packageSpecification.workPackageHash)
+              })
+        else {
+            throw .duplicatedWorkPackage
+        }
+
         var firstCachedAccount: (ServiceIndex, ServiceAccountDetails)?
         var additionalCachedAccounts: [(ServiceIndex, ServiceAccountDetails)] = []
 
@@ -245,8 +240,6 @@ extension Guaranteeing {
         )
         let previousCoreKeys = withoutOffenders(keys: previousValidators.map(\.ed25519))
 
-        var workPackageHashes = Set<Data32>()
-
         var oldLookups = [Data32: Data32]()
 
         var reporters = Set<Ed25519PublicKey>()
@@ -290,7 +283,6 @@ extension Guaranteeing {
             }
 
             oldLookups[report.packageSpecification.workPackageHash] = report.packageSpecification.segmentRoot
-            workPackageHashes.insert(report.packageSpecification.workPackageHash)
 
             let isCurrent = (guarantee.timeslot / coreAssignmentRotationPeriod) == (timeslot / coreAssignmentRotationPeriod)
             let keys = isCurrent ? currentCoreKeys : previousCoreKeys
@@ -335,12 +327,6 @@ extension Guaranteeing {
             }
         }
 
-        let recentWorkPackageHashes: Set<Data32> = Set(recentHistory.items.flatMap(\.lookup.keys))
-        let pipelinedWorkReportHashes = pipelinedWorkReportHashes(recentWorkPackageHashes: recentWorkPackageHashes)
-        guard pipelinedWorkReportHashes.isDisjoint(with: workPackageHashes) else {
-            throw .duplicatedWorkPackage
-        }
-
         for guarantee in extrinsic.guarantees {
             let report = guarantee.workReport
             let context = report.refinementContext
@@ -374,9 +360,7 @@ extension Guaranteeing {
             }
 
             for prerequisiteWorkPackage in context.prerequisiteWorkPackages.union(report.lookup.keys) {
-                guard recentWorkPackageHashes.contains(prerequisiteWorkPackage) ||
-                    workPackageHashes.contains(prerequisiteWorkPackage)
-                else {
+                guard oldLookups[prerequisiteWorkPackage] != nil else {
                     throw .prerequisiteNotFound
                 }
             }

@@ -50,22 +50,6 @@ struct ServiceStatisticsMapEntry: Codable, Equatable {
     var record: Statistics.Service
 }
 
-/// STF fixtures use fixed-width gas values, unlike the compact state encoding.
-private struct AccumulatePrivileges: Equatable, Codable {
-    var manager: ServiceIndex
-    var assigners: ConfigFixedSizeArray<ServiceIndex, ProtocolConfig.TotalNumberOfCores>
-    var designator: ServiceIndex
-    var registrar: ServiceIndex
-    @CodingAs<SortedKeyValues<ServiceIndex, Gas>> var alwaysAcc: [ServiceIndex: Gas]
-
-    var value: PrivilegedServices {
-        PrivilegedServices(
-            manager: manager, assigners: assigners, designator: designator,
-            registrar: registrar, alwaysAcc: alwaysAcc,
-        )
-    }
-}
-
 private struct AccumulateState: Equatable, Codable {
     var timeslot: TimeslotIndex
     var entropy: Data32
@@ -77,7 +61,7 @@ private struct AccumulateState: Equatable, Codable {
         SortedUniqueArray<Data32>,
         ProtocolConfig.EpochLength,
     >
-    var privilegedServices: AccumulatePrivileges
+    var privilegedServices: PrivilegedServices
     var serviceStatistics: [ServiceStatisticsMapEntry]
     var accounts: [AccountsMapEntry]
 }
@@ -242,7 +226,7 @@ struct AccumulateTests {
         let preState = testcase.preState
         var fullState = try FullAccumulateState(
             timeslot: preState.timeslot,
-            privilegedServices: preState.privilegedServices.value,
+            privilegedServices: preState.privilegedServices,
             validatorQueue: .init(config: config, defaultValue: .dummy(config: config)),
             authorizationQueue: .init(config: config, defaultValue: .init(config: config, defaultValue: Data32())),
             accumulationQueue: preState.accumulationQueue,
@@ -281,7 +265,7 @@ struct AccumulateTests {
                 #expect(content.root == expectedRoot)
                 #expect(fullState.accumulationQueue == testcase.postState.accumulationQueue)
                 #expect(fullState.accumulationHistory == testcase.postState.accumulationHistory)
-                #expect(fullState.privilegedServices == testcase.postState.privilegedServices.value)
+                #expect(fullState.privilegedServices == testcase.postState.privilegedServices)
                 for entry in testcase.postState.serviceStatistics {
                     let actual = content.2[entry.id]
                     #expect(UInt(actual?.items ?? 0) == entry.record.accumulates.count)

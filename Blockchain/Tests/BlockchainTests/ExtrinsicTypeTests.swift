@@ -147,7 +147,7 @@ struct ExtrinsicTypeTests {
     }
 
     @Test
-    func privilegedServicesCodecsRoundTripCompactGas() throws {
+    func privilegedServicesEncodeFixedWidthGas() throws {
         let config = ProtocolConfigRef.tiny
         let services = try PrivilegedServices(
             manager: 1,
@@ -157,9 +157,16 @@ struct ExtrinsicTypeTests {
             alwaysAcc: [6: Gas(7), 8: Gas(9)],
         )
 
+        let encoded = try JamEncoder.encode(services)
+        // C(12) stores each service ID in four bytes and each gas value in eight.
+        #expect(encoded == Data([
+            1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0,
+            2, 6, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+            8, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0,
+        ]))
         let jamDecoded = try JamDecoder.decode(
             PrivilegedServices.self,
-            from: JamEncoder.encode(services),
+            from: encoded,
             withConfig: config,
         )
         #expect(jamDecoded == services)

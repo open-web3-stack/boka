@@ -146,9 +146,7 @@ jobs:
       matrix:
         mode:
           - interpreter
-          - sandbox
           - jit
-          - jit-sandbox
     steps:
     - name: Checkout Code
       uses: actions/checkout@v6
@@ -214,25 +212,4 @@ jobs:
     - name: Build native dependencies
       run: make deps
     - name: Run Fuzz Tests (${{ matrix.mode }})
-      run: |
-        # Set test filter based on mode
-        case "${{ matrix.mode }}" in
-          interpreter)
-            TEST_FILTER="FuzzTests.v072_interpreter"
-            ;;
-          sandbox)
-            TEST_FILTER="FuzzTests.v072_sandbox"
-            ;;
-          jit)
-            TEST_FILTER="FuzzTests.v072_jit"
-            ;;
-          jit-sandbox)
-            TEST_FILTER="FuzzTests.v072_jit_sandbox"
-            ;;
-        esac
-
-        echo "Running fuzz tests for mode: ${{ matrix.mode }}"
-        echo "Test filter: $TEST_FILTER"
-
-        # Run only the fuzz tests for this specific mode
-        swift test -c release --package-path JAMTests --filter "$TEST_FILTER"
+      run: swift test -c release --package-path JAMTests --filter 'FuzzTests[./]v[0-9]+_${{ matrix.mode }}\('

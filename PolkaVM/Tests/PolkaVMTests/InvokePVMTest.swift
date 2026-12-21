@@ -25,6 +25,31 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test(arguments: [
+        (207_072, 32, 32),
+        (4_295_174_368, 32, 0),
+        (207_072, 4_294_967_328, 0),
+        (207_072, UInt64.max, 0),
+        (0, 32, 0),
+    ])
+    func haltOutputRange(_ range: (address: UInt64, length: UInt64, expectedCount: Int)) async {
+        // load_imm_64 r7, address; load_imm_64 r8, length; jump_ind r0
+        var code = Data([0, 0, 22, 20, 7])
+        withUnsafeBytes(of: range.address.littleEndian) { code.append(contentsOf: $0) }
+        code.append(contentsOf: [20, 8])
+        withUnsafeBytes(of: range.length.littleEndian) { code.append(contentsOf: $0) }
+        code.append(contentsOf: [50, 0, 1, 4, 16])
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code, heapPages: 20)
+        for mode in [ExecutionMode(), .jit] {
+            let (reason, _, output) = await invokePVM(
+                config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                gas: Gas(1_000_000), argumentData: Data(), ctx: nil,
+            )
+            #expect(reason == .halt)
+            #expect(output == Data(count: range.expectedCount))
+        }
+    }
+
     @Test func emptyProgram() async {
         let config = DefaultPvmConfig()
         let (exitReason, _, output) = await invokePVM(

@@ -1,5 +1,6 @@
 import Codec
 import Foundation
+import PolkaVM
 import TracingUtils
 import Utils
 
@@ -53,6 +54,7 @@ public final class Runtime {
     }
 
     public let config: ProtocolConfigRef
+    private let executionMode: ExecutionMode
 
     /// nil means no ancestry tracking and checking
     public var ancestry: ConfigLimitedSizeArray<AncestryItem, ProtocolConfig.Int0, ProtocolConfig.MaxLookupAnchorAge>?
@@ -60,9 +62,11 @@ public final class Runtime {
     public init(
         config: ProtocolConfigRef,
         ancestry: ConfigLimitedSizeArray<AncestryItem, ProtocolConfig.Int0, ProtocolConfig.MaxLookupAnchorAge>? = nil,
+        executionMode: ExecutionMode = [],
     ) {
         self.config = config
         self.ancestry = ancestry
+        self.executionMode = executionMode
     }
 
     public func updateAncestry(with block: BlockRef) {
@@ -223,6 +227,7 @@ public final class Runtime {
                 timeslot: block.header.timeslot,
                 prevTimeslot: prevState.value.timeslot,
                 entropy: newState.entropyPool.t0,
+                executionMode: executionMode,
             )
 
             newState.lastAccumulationOutputs = commitments

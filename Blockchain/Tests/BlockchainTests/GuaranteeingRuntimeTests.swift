@@ -51,6 +51,23 @@ struct GuaranteeingRuntimeTests {
     }
 
     @Test
+    func rejectsPackagesAlreadyQueuedOrPending() async throws {
+        let account = makeAccount(codeHash: data32(1), minItemGas: Gas(10))
+        var state = try GuaranteeingState(config: config, serviceAccounts: [7: account])
+        let extrinsic = try makeExtrinsic(digests: [makeDigest(serviceIndex: 7, codeHash: data32(1), gasLimit: Gas(10))])
+        let guarantee = extrinsic.guarantees[0]
+        state.accumulationQueue[0] = [AccumulationQueueItem(workReport: guarantee.workReport, dependencies: [])]
+        await expectGuaranteeingError(.duplicatedWorkPackage) {
+            try await state.validateGuarantees(config: config, extrinsic: extrinsic)
+        }
+        state.accumulationQueue[0] = []
+        state.availabilityAssignments[0] = ReportItem(guarantee: guarantee, timeslot: 0)
+        await expectGuaranteeingError(.duplicatedWorkPackage) {
+            try await state.validateGuarantees(config: config, extrinsic: extrinsic)
+        }
+    }
+
+    @Test
     func validateGuaranteesRejectsMissingServiceAccount() async throws {
         let state = try GuaranteeingState(config: config)
         let extrinsic = try makeExtrinsic(digests: [

@@ -87,6 +87,7 @@ struct AccumulationMergeTests {
             registrar: 0,
             alwaysAcc: [:],
             entropy: Data32(),
+            executionMode: [],
         )
     }
 
