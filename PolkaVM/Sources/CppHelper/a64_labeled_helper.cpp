@@ -4,6 +4,7 @@
 #include "helper.hh"
 #include "jit_gas_costs.hh"
 #include "a64_registers.hh"
+#include "jit_emission_errors.hh"
 #include "runtime_context_internal.hh"
 #include "jit_label_manager.hh"
 #include "jit_control_flow.hh"
@@ -313,6 +314,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     };
 
     // Use the runtime from the context (owned by Swift)
+    EmissionErrors errors;
     CodeHolder code;
     Error err = code.init(ctx->runtime->environment());
     if (err != kErrorOk) {
@@ -327,6 +329,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     }
 
     // Create ARM64 assembler
+    code.set_error_handler(&errors);
     a64::Assembler a(&code);
 
     // Prologue: save callee-saved registers
@@ -357,8 +360,21 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     Label panicLabel = a.new_label();      // Panic exit (trap, address < 65536) - w0 = -1
     Label pagefaultLabel = a.new_label();  // Page fault exit (address >= memory_size) - w0 = 3
     Label outOfGasLabel = a.new_label();   // Out of gas exit - w0 = 1
-    Label unsupportedLabel = a.new_label();// Unsupported instruction - exit to interpreter - w0 = 2
     Label epilogueLabel = a.new_label();   // Epilogue (restore registers and return)
+
+    // Conditional branches reach ±1 MiB. Redirect them through local exits in
+    // long functions, keeping the common path to one conditional instruction.
+    size_t exitStart = a.offset();
+    auto localPanic = a.new_label();
+    auto localFault = a.new_label();
+    auto localGas = a.new_label();
+    auto localReturn = a.new_label();
+    auto bindExits = [&] {
+        a.bind(localPanic); a.b(panicLabel);
+        a.bind(localFault); a.b(pagefaultLabel);
+        a.bind(localGas); a.b(outOfGasLabel);
+        a.bind(localReturn); a.b(epilogueLabel);
+    };
 
     Label dynamicJump = a.new_label();
     Label jumpTable = a.new_label();
@@ -369,9 +385,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     ControlFlowGraph cfg;
     cfg.build(codeBuffer, codeSize, skipTable, skipTableSize, bitmask, initialPC, targets, targetCount);
 
-    fprintf(stderr, "[JIT ARM64 CFG] Found %zu reachable PCs out of %zu total PCs\n",
-            cfg.getReachablePCs().size(), static_cast<size_t>(codeSize));
-
     // === GAS ACCOUNTING HELPER ===
     // Lambda to deduct gas and check for exhaustion
     auto deductGas = [&](uint64_t gasCost) -> void {
@@ -380,7 +393,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         // Subtract gas cost and set flags
         a.mov(a64::x1, gasCost);
         a.subs(x0, x0, a64::x1);
-        a.b_lo(outOfGasLabel);
+        a.b_lo(localGas);
         a.str(x0, a64::ptr(a64::x22));
     };
 
@@ -398,6 +411,17 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     std::sort(orderedReachablePCs.begin(), orderedReachablePCs.end());
 
     for (uint32_t pc : orderedReachablePCs) {
+        if (a.offset() - exitStart >= 512 * 1024) {
+            const Label resume = a.new_label();
+            a.b(resume);
+            bindExits();
+            a.bind(resume);
+            localPanic = a.new_label();
+            localFault = a.new_label();
+            localGas = a.new_label();
+            localReturn = a.new_label();
+            exitStart = a.offset();
+        }
         uint8_t opcode = codeBuffer[pc];
         uint32_t instrSize = getInstrSize(pc);
 
@@ -569,7 +593,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             a.blr(a64::x9);
 
             // Host functions update guest registers directly. The return value is an exit status.
-            a.cbnz(w0, epilogueLabel);
+            a.cbnz(w0, localReturn);
 
             continue;
         }
@@ -594,10 +618,10 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
                 a.mov(w0, uint32_t(mem.offset));
             }
             a.cmp(w0, 65536);
-            a.b_lo(panicLabel);
+            a.b_lo(localPanic);
             if (mem.width > 1) a.add(x1, x0, mem.width - 1);
             a.cmp(mem.width > 1 ? x1 : x0, x21);
-            a.b_hs(pagefaultLabel);
+            a.b_hs(localFault);
 
             // Check one permission bit per touched 4 KiB page. x0 remains the guest address.
             a.ldr(x2, ptr(x24, mem.load ? offsetof(JITHostFunctionTable, readMap) : offsetof(JITHostFunctionTable, writeMap)));
@@ -747,6 +771,9 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
 
     }
 
+    // A fallthrough at the end of code is a trap.
+    bindExits();
+
     // Bind panic label
     a.bind(panicLabel);
     a.mov(a64::w0, -1);  // Exit code -1 = panic(.trap)
@@ -815,6 +842,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     }
 
     // Generate the function code
+    if (errors.first != kErrorOk || code.has_unresolved_fixups()) return 3;
     Error addErr = ctx->runtime->add(funcOut, &code);
     if (addErr != kErrorOk) {
         return int32_t(addErr);

@@ -5,6 +5,21 @@ import Utils
 
 @Suite(.serialized)
 struct JITGasCostsTests {
+    @Test func gasExitInLargeProgram() async {
+        // Enough 64-bit loads to place the exit beyond ARM64's conditional branch range.
+        let count = 16_384
+        var code = Data([0, 0]) + Data(UInt64(2 * count + 1).encode(method: .variableWidth))
+        for _ in 0 ..< count { code.append(contentsOf: [130, 0x72]) }
+        code.append(0)
+        code.append(Data(repeating: 0x55, count: count / 4))
+        code.append(1)
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code)
+        let (exit, gas, _) = await invokePVM(config: DefaultPvmConfig(), executionMode: .jit, blob: blob,
+                                          pc: 0, gas: Gas(1), argumentData: nil, ctx: nil)
+        #expect(exit == .outOfGas)
+        #expect(gas == Gas(0))
+    }
+
     static func program(size: Int, blockSize: Int, jumpWidth: Int = 4) throws -> ProgramCode {
         var code = Data(repeating: 2, count: size)
         var mask = Data(repeating: 255, count: (size + 7) / 8)

@@ -4,6 +4,7 @@
 #include "helper.hh"
 #include "jit_gas_costs.hh"
 #include "x64_registers.hh"
+#include "jit_emission_errors.hh"
 #include "runtime_context_internal.hh"
 #include "jit_label_manager.hh"
 #include "jit_control_flow.hh"
@@ -344,6 +345,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     };
 
     // Use the runtime from the context (owned by Swift)
+    EmissionErrors errors;
     CodeHolder code;
     Error err = code.init(ctx->runtime->environment());
     if (err != kErrorOk) {
@@ -358,6 +360,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     }
 
     // Create x86 assembler
+    code.set_error_handler(&errors);
     x86::Assembler a(&code);
 
     // Prologue: save callee-saved registers
@@ -379,9 +382,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     // Create label manager
     LabelManager labelManager;
 
-    // We'll build the dispatcher table after compilation, using labels that get created
-    // during the normal compilation process (via labelManager)
-
     // Create exit labels for different exit conditions
     Label exitLabel = a.new_label();       // Normal exit (halt) - eax = 0
     Label panicLabel = a.new_label();      // Panic exit (trap, address < 65536) - eax = -1
@@ -398,9 +398,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     // This matches interpreter behavior and reduces semantic differences
     ControlFlowGraph cfg;
     cfg.build(codeBuffer, codeSize, skipTable, skipTableSize, bitmask, initialPC, targets, targetCount);
-
-    fprintf(stderr, "[JIT CFG] Found %zu reachable PCs out of %zu total PCs\n",
-            cfg.getReachablePCs().size(), static_cast<size_t>(codeSize));
 
     // Transfer CFG jump targets to label manager
     // The CFG correctly identifies jump targets using bitmask scanning for variable-length instructions
@@ -882,6 +879,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     }
 
     // Generate the function code
+    if (errors.first != kErrorOk || code.has_unresolved_fixups()) return 3;
     Error addErr = ctx->runtime->add(funcOut, &code);
     if (addErr != kErrorOk) {
         return int32_t(addErr);
