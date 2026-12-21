@@ -5,167 +5,6 @@ import Foundation
 import TracingUtils
 import Utils
 
-// MARK: - In-Memory Code Cache
-
-/// Cache entry for compiled JIT code
-private struct JITCacheEntry {
-    let functionPtr: UnsafeRawPointer
-    let dispatcherTable: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
-    let dispatcherTableSize: UInt32
-    let bytecode: Data // Store actual bytecode for hash collision verification
-    let configHash: Int
-    let initialPC: UInt32
-    let runtimeContext: JITRuntimeContext // Runtime context for cleanup
-}
-
-/// Simple in-memory cache for JIT-compiled functions with LRU eviction
-/// Key: (bytecodeHash, configHash, initialPC)
-private final class JITCodeCache {
-    private var cache: [String: JITCacheEntry] = [:]
-    private var accessOrder: [String] = [] // Track access order for LRU eviction
-    private let logger = Logger(label: "JITCodeCache")
-    private let maxCacheSize: Int
-    private var hitCount = 0
-    private var missCount = 0
-
-    // Lock to protect cache access during concurrent execution
-    private let lock = Utils.ReadWriteLock()
-    private let runtimeContext: JITRuntimeContext
-
-    /// Maximum cache size - prevents unbounded memory growth
-    /// Each entry can be ~10KB+, so 100 entries = ~1MB max
-    private static let defaultMaxSize = 100
-
-    /// Generate cache key from bytecode, config, and PC
-    private func makeKey(bytecodeHash: Int, configHash: Int, initialPC: UInt32) -> String {
-        "\(bytecodeHash)-\(configHash)-\(initialPC)"
-    }
-
-    /// Initialize cache with optional max size
-    init(maxSize: Int = defaultMaxSize, runtimeContext: JITRuntimeContext) {
-        maxCacheSize = maxSize
-        self.runtimeContext = runtimeContext
-    }
-
-    /// Generate hash from bytecode data
-    private func hashBytecode(_ bytecode: Data) -> Int {
-        // Simple hash using Fowler-Noll-Vo (FNV-1a) algorithm
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in bytecode {
-            hash ^= UInt64(byte)
-            hash = hash &* 1_099_511_628_211
-        }
-        return Int(truncatingIfNeeded: hash)
-    }
-
-    /// Generate hash from PvmConfig
-    private func hashConfig(_ config: PvmConfig) -> Int {
-        // Hash relevant config fields that affect JIT compilation
-        var hasher = Hasher()
-        hasher.combine(config.initialHeapPages)
-        hasher.combine(config.stackPages)
-        hasher.combine(config.pvmMemoryPageSize)
-        hasher.combine(config.pvmDynamicAddressAlignmentFactor)
-        return hasher.finalize()
-    }
-
-    /// Lookup compiled function in cache
-    func lookup(bytecode: Data, config: PvmConfig, initialPC: UInt32) -> JITCacheEntry? {
-        let bytecodeHash = hashBytecode(bytecode)
-        let configHash = hashConfig(config)
-        let key = makeKey(bytecodeHash: bytecodeHash, configHash: configHash, initialPC: initialPC)
-
-        return lock.withReadLock {
-            if let entry = cache[key] {
-                // CRITICAL: Verify actual bytecode matches to prevent hash collision attacks
-                // Hash collisions are extremely unlikely with FNV-1a but not impossible
-                if entry.bytecode == bytecode {
-                    // Update access order for LRU (move to end = most recently used)
-                    // NOTE: This requires write lock, but we optimize for read-heavy workload
-                    // by accepting slightly stale access order during concurrent lookups
-                    if let index = accessOrder.firstIndex(of: key) {
-                        accessOrder.remove(at: index)
-                        accessOrder.append(key)
-                    }
-
-                    hitCount += 1
-                    logger
-                        .debug(
-                            "JIT cache HIT (hits: \(hitCount), misses: \(missCount), ratio: \(hitCount * 100 / (hitCount + missCount))%)",
-                        )
-                    return entry
-                } else {
-                    // Hash collision detected - unlikely but possible
-                    logger.warning("JIT cache hash collision detected - treating as miss")
-                }
-            }
-
-            missCount += 1
-            logger.debug("JIT cache MISS (hits: \(hitCount), misses: \(missCount), ratio: \(hitCount * 100 / (hitCount + missCount))%)")
-            return nil
-        }
-    }
-
-    /// Store compiled function in cache
-    func store(
-        bytecode: Data,
-        config: PvmConfig,
-        initialPC: UInt32,
-        functionPtr: UnsafeRawPointer,
-        dispatcherTable: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
-        dispatcherTableSize: UInt32,
-    ) {
-        let bytecodeHash = hashBytecode(bytecode)
-        let configHash = hashConfig(config)
-        let key = makeKey(bytecodeHash: bytecodeHash, configHash: configHash, initialPC: initialPC)
-
-        lock.withWriteLock {
-            // Evict least recently used entry if cache is full
-            if cache.count >= maxCacheSize, let lruKey = accessOrder.first {
-                if let evictedEntry = cache.removeValue(forKey: lruKey) {
-                    // Free dispatcher table and function code for evicted entry
-                    evictedEntry.runtimeContext.releaseFunction(functionPtr: evictedEntry.functionPtr)
-                }
-                accessOrder.removeFirst()
-                logger.debug("JIT cache EVICTED entry (cache size: \(cache.count), max: \(maxCacheSize))")
-            }
-
-            let entry = JITCacheEntry(
-                functionPtr: functionPtr,
-                dispatcherTable: dispatcherTable,
-                dispatcherTableSize: dispatcherTableSize,
-                bytecode: bytecode,
-                configHash: configHash,
-                initialPC: initialPC,
-                runtimeContext: runtimeContext,
-            )
-
-            cache[key] = entry
-            accessOrder.append(key) // Mark as most recently used
-            logger.debug("JIT cache STORE - Total entries: \(cache.count)")
-        }
-    }
-
-    /// Clear all cached entries
-    func clear() {
-        // Free dispatcher tables and function code for all entries
-        for entry in cache.values {
-            // Use wrapper methods for type-safe cleanup
-            entry.runtimeContext.releaseFunction(functionPtr: entry.functionPtr)
-        }
-        cache.removeAll()
-        accessOrder.removeAll()
-        hitCount = 0
-        missCount = 0
-        logger.debug("JIT cache CLEARED")
-    }
-
-    /// Get cache statistics
-    func stats() -> (hits: Int, misses: Int, size: Int) {
-        (hitCount, missCount, cache.count)
-    }
-}
-
 /// Static C-callable trampoline that calls the instance method.
 /// Must be defined before JITExecutionContext so it can be referenced in init.
 private func dispatchHostCall_C_Trampoline(
@@ -202,7 +41,7 @@ private func dispatchHostCall_C_Trampoline(
 //
 // ❌ **UNSAFE**:
 // - Concurrent calls to `execute()` on the same instance
-// - Shared access to `context.syncHostCallHandler` or `context.currentProgramCode`
+// - Shared access to `context.syncHostCallHandler`
 //
 // ## Concurrency Architecture
 //
@@ -257,12 +96,9 @@ private final class JITExecutionContext {
     let jitHostFunctionTablePtr: UnsafeMutablePointer<JITHostFunctionTable>
 
     // Memory protection bitmaps (128KB each for 2^20 bits)
-    var readMapBitmap: UnsafeMutablePointer<UInt8>?
-    var writeMapBitmap: UnsafeMutablePointer<UInt8>?
-    let bitmapSize = (1 << 20) / 8
-
-    /// Program code being executed
-    var currentProgramCode: ProgramCode?
+    private static let bitmapSize = (1 << 20) / 8
+    let readMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: bitmapSize)
+    let writeMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: bitmapSize)
 
     /// Host function handler (bridge from sync JIT to async Swift)
     var syncHostCallHandler: ((
@@ -299,17 +135,32 @@ private final class JITExecutionContext {
             dispatcherJumpTable: nil,
             dispatcherJumpTableSize: 0,
             heapEnd: 0, // Will be set from StandardMemory before execution
-            readMap: nil, // Will be set from StandardMemory before execution
-            writeMap: nil, // Will be set from StandardMemory before execution
+            readMap: readMapBitmap,
+            writeMap: writeMapBitmap,
         ))
+    }
+
+    func prepareMemory(layout: JITMemoryLayout, pageSize: UInt32) {
+        jitHostFunctionTablePtr.pointee.heapEnd = layout.memory.heapEnd
+        readMapBitmap.initialize(repeating: 0, count: Self.bitmapSize)
+        writeMapBitmap.initialize(repeating: 0, count: Self.bitmapSize)
+        for zone in layout.zones where zone.size > 0 {
+            let first = zone.originalBase / pageSize
+            let last = (zone.originalBase + zone.size - 1) / pageSize
+            for page in first ... last {
+                let byte = Int(page / 8)
+                let bit = UInt8(1 << (page % 8))
+                readMapBitmap[byte] |= bit
+                if zone.writable { writeMapBitmap[byte] |= bit }
+            }
+        }
     }
 
     deinit {
         // Cleanup all resources
         syncHostCallHandler = nil
-        currentProgramCode = nil
-        readMapBitmap?.deallocate()
-        writeMapBitmap?.deallocate()
+        readMapBitmap.deallocate()
+        writeMapBitmap.deallocate()
         jitHostFunctionTablePtr.deinitialize(count: 1)
         jitHostFunctionTablePtr.deallocate()
     }
@@ -327,26 +178,8 @@ final class ExecutorBackendJIT {
     // Each instance has its own JITCompiler with its own RuntimeContext
     // This makes C++ completely thread-agnostic - no global locks needed
     // Multiple ExecutorBackendJIT instances can execute concurrently without any serialization
-    private let jitCompiler: JITCompiler
-    private let jitExecutor: JITExecutor
-    private let codeCache: JITCodeCache
-
-    // TODO: Add support for debugging JIT-compiled code (instruction tracing, register dumps)
-    // TODO: Implement proper memory management for JIT code (code cache eviction policies)
-    // TODO: Add support for tiered compilation (interpret first, then JIT hot paths)
-
-    init() {
-        // Initialize JIT compiler (creates its own RuntimeContext)
-        jitCompiler = JITCompiler()
-        jitExecutor = JITExecutor()
-        // Initialize code cache with reference to runtime context for cleanup
-        codeCache = JITCodeCache(runtimeContext: jitCompiler.getRuntimeContext())
-    }
-
-    deinit {
-        // Clear the code cache (frees dispatcher tables and function code for all cached entries)
-        codeCache.clear()
-    }
+    private let jitCompiler = JITCompiler()
+    private let jitExecutor = JITExecutor()
 
     func execute(
         config: PvmConfig,
@@ -426,10 +259,6 @@ final class ExecutorBackendJIT {
         argumentData: Data?,
         ctx: (any InvocationContext)?,
     ) throws -> VMExecutionResult {
-        // Create execution context for this invocation
-        // Each execution gets its own isolated state, making this thread-safe
-        let context = JITExecutionContext(trampolineFn: dispatchHostCall_C_Trampoline)
-
         var currentGas = gas // Mutable copy for JIT execution
 
         do {
@@ -441,7 +270,6 @@ final class ExecutorBackendJIT {
             let standardProgram: StandardProgram
             do {
                 standardProgram = try StandardProgram(blob: blob, argumentData: argumentData)
-                context.currentProgramCode = standardProgram.code
             } catch {
                 logger.error("Failed to create StandardProgram: \(error)")
                 return VMExecutionResult(
@@ -468,102 +296,24 @@ final class ExecutorBackendJIT {
             let memoryLayout = try JITMemoryLayout(standardProgram: standardProgram)
             let totalMemorySize = memoryLayout.mappedSize
 
-            // Safely unwrap programCode with proper error handling
-            guard let programCode = context.currentProgramCode else {
-                logger.error("ProgramCode not available for JIT compilation")
-                return VMExecutionResult(
-                    exitReason: .panic(.trap),
-                    gasUsed: gas,
-                    outputData: nil,
-                    finalRegisters: Registers(),
-                    finalPC: 0,
-                )
-            }
-
-            // Get initial memory from StandardProgram for proper initialization
-            let initialMemory = standardProgram.initialMemory
-
-            // Check cache for previously compiled function
-            // TEMPORARY: Disable cache to force recompilation with correct memory size
-            // TODO: Add memory size to cache key to properly enable caching
-            let bytecode = programCode.code
-            logger
-                .debug(
-                    "🔍 JIT bytecode: \(bytecode.prefix(20).map { String(format: "%02x", $0) }.joined(separator: " "))... (total: \(bytecode.count) bytes)",
-                )
-            logger.debug("🔍 JIT initial PC: \(pc)")
-
-            // CRITICAL: JIT compilation is protected by executionLock wrapping the entire method
-            // TODO: Re-enable JIT caching after debugging (currently disabled for troubleshooting)
-            let (compiledFuncPtr, dispatcherTable, dispatcherTableSize): (
-                UnsafeMutableRawPointer,
-                UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
-                UInt32,
+            let programCode = standardProgram.code
+            let initialMemory = memoryLayout.memory
+            // Dynamic jump targets are embedded in the native function. Its lifetime
+            // is one invocation, including all synchronous calls back into Swift.
+            let compiledFuncPtr = try jitCompiler.compile(
+                program: programCode,
+                initialPC: pc,
+                config: config,
+                targetArchitecture: targetArchitecture,
+                jitMemorySize: totalMemorySize,
+                skipTable: programCode.skipValues,
+                blockGasCosts: JITGasCosts(program: programCode),
             )
-            if false, let cachedEntry = codeCache.lookup(bytecode: bytecode, config: config, initialPC: pc) {
-                // Cache hit - use cached function pointer
-                compiledFuncPtr = UnsafeMutableRawPointer(mutating: cachedEntry.functionPtr)
-                dispatcherTable = cachedEntry.dispatcherTable
-                dispatcherTableSize = cachedEntry.dispatcherTableSize
-            } else {
-                // Cache miss - compile and cache the function
+            defer { jitCompiler.getRuntimeContext().releaseFunction(functionPtr: compiledFuncPtr) }
 
-                // Extract skip table from programCode for variable-length instruction encoding
-                // This is CRITICAL for instructions like LoadImmJump, BranchImm, etc.
-                let skipTable = programCode.skipValues
-
-                let funcPtr = try jitCompiler.compile(
-                    program: programCode,
-                    initialPC: pc,
-                    config: config,
-                    targetArchitecture: targetArchitecture,
-                    jitMemorySize: totalMemorySize,
-                    skipTable: skipTable,
-                    blockGasCosts: JITGasCosts(program: programCode),
-                )
-
-                // Retrieve dispatcher jump table for this compiled function
-                // Use type-safe wrapper method
-                let runtimeCtx = jitCompiler.getRuntimeContext()
-
-                // Use wrapper's getDispatcherTable method which returns optional tuple
-                if let (table, size) = runtimeCtx.getDispatcherTable(for: funcPtr) {
-                    // Store in cache for future use
-                    codeCache.store(
-                        bytecode: bytecode,
-                        config: config,
-                        initialPC: pc,
-                        functionPtr: funcPtr,
-                        dispatcherTable: table,
-                        dispatcherTableSize: UInt32(size),
-                    )
-
-                    compiledFuncPtr = funcPtr
-                    dispatcherTable = table
-                    dispatcherTableSize = UInt32(size)
-                } else {
-                    compiledFuncPtr = funcPtr
-                    dispatcherTable = nil
-                    dispatcherTableSize = 0
-                }
-            }
-
-            // Update the JITHostFunctionTable with the dispatcher table
-            if let table = dispatcherTable {
-                logger.debug("Dispatcher table retrieved: \(dispatcherTableSize) entries")
-                context.jitHostFunctionTablePtr.pointee.dispatcherJumpTable = table
-                context.jitHostFunctionTablePtr.pointee.dispatcherJumpTableSize = dispatcherTableSize
-            } else {
-                if JITPlatform.getCurrentTargetArchitecture() == .arm64 {
-                    logger.debug("No dispatcher table found for compiled function (expected on ARM64)")
-                } else {
-                    logger.warning("No dispatcher table found for compiled function - JumpInd may fall back to interpreter")
-                }
-            }
-
-            // Initialize registers from StandardProgram
-            // Always use initialRegisters to match VMStateInterpreter behavior
-            // VMStateInterpreter uses program.initialRegisters even when argumentData is nil
+            let context = JITExecutionContext(trampolineFn: dispatchHostCall_C_Trampoline)
+            // The C trampoline holds an unretained reference to the context.
+            defer { withExtendedLifetime(context) {} }
             var registers: Registers = standardProgram.initialRegisters
 
             // Log initial register values for debugging
@@ -576,11 +326,6 @@ final class ExecutorBackendJIT {
             // We're capturing the invocationContext into a closure that will be called synchronously
             if let invocationContext = ctx {
                 context.syncHostCallHandler = { [unowned context, logger] hostCallIndex, guestRegistersPtr, guestMemoryBasePtr, guestMemorySize, guestGasPtr -> UInt32 in
-                    guard let programCode = context.currentProgramCode else {
-                        logger.error("No program code available for host call")
-                        return JITHostCallError.internalErrorInvalidContext.rawValue
-                    }
-
                     // Create a VMStateJIT adapter
                     // NOTE: PC is tracked internally by JIT-compiled code, not exposed to host calls.
                     // Using 0 as initialPC. The PC value is typically not needed by host functions,
@@ -592,13 +337,13 @@ final class ExecutorBackendJIT {
                         jitGasPtr: guestGasPtr,
                         programCode: programCode,
                         initialPC: 0,
-                        standardMemory: standardProgram.initialMemory as? StandardMemory,
+                        standardMemory: initialMemory,
                         heapGrowth: { previous, current in
                             for page in previous ..< current {
                                 let byte = Int(page / 8)
                                 let bit = UInt8(1 << (page % 8))
-                                context.readMapBitmap?[byte] |= bit
-                                context.writeMapBitmap?[byte] |= bit
+                                context.readMapBitmap[byte] |= bit
+                                context.writeMapBitmap[byte] |= bit
                             }
                             context.jitHostFunctionTablePtr.pointee.heapEnd = current * UInt32(config.pvmMemoryPageSize)
                         },
@@ -681,237 +426,20 @@ final class ExecutorBackendJIT {
                         }
                     }
                 }
-            } else {
-                // Clear the handler if no context provided
-                context.syncHostCallHandler = nil
             }
 
-            // Get pointer to heap-allocated JITHostFunctionTable
-            let invocationContextPointer = UnsafeMutableRawPointer(context.jitHostFunctionTablePtr)
-
-            // Execute the JIT-compiled function
-            // CRITICAL: Must wrap execute call in withUnsafeBytes to ensure jump table pointer remains valid
-            let (exitReason, memoryInfo): (ExitReason, MemoryAllocationInfo)
-            let memoryBuffer: UnsafeMutablePointer<UInt8> // Extract pointer for use in output reading
-
-            if let programCode = context.currentProgramCode {
-                // Populate jump table data for JumpInd instruction support
-                // and execute while the pointer is still valid
-                let (er, mi): (ExitReason, MemoryAllocationInfo) = try programCode.jumpTable.withUnsafeBytes { rawBufferPointer in
-                    // Set jump table data pointer (valid only within this closure)
-                    context.jitHostFunctionTablePtr.pointee.jumpTableData = rawBufferPointer.baseAddress?
-                        .assumingMemoryBound(to: UInt8.self)
-                    context.jitHostFunctionTablePtr.pointee.jumpTableSize = UInt32(programCode.jumpTable.count)
-                    context.jitHostFunctionTablePtr.pointee.jumpTableEntrySize = programCode.jumpTableEntrySize
-                    // Guard against division by zero when jumpTableEntrySize is 0 (empty jump table)
-                    context.jitHostFunctionTablePtr.pointee.jumpTableEntriesCount =
-                        programCode.jumpTableEntrySize > 0
-                            ? UInt32(programCode.jumpTable.count / Int(programCode.jumpTableEntrySize))
-                            : 0
-                    context.jitHostFunctionTablePtr.pointee.alignmentFactor = UInt32(config.pvmDynamicAddressAlignmentFactor)
-
-                    // CRITICAL FIX: Initialize heapEnd for JIT sbrk instruction
-                    // Get initial heap end from StandardMemory to match interpreter behavior
-                    if let stdMem = initialMemory as? StandardMemory {
-                        context.jitHostFunctionTablePtr.pointee.heapEnd = stdMem.heapEnd
-                    } else {
-                        // Fallback: use heap zone start address from config
-                        // This should not happen in normal operation
-                        logger.error("initialMemory is not StandardMemory, using default heapEnd")
-                        let ZZ = UInt32(config.pvmProgramInitZoneSize)
-                        let Z = StandardProgram.alignToZoneSize
-                        let heapStart = 2 * ZZ + Z(UInt32(standardProgram.code.code.count), config)
-                        context.jitHostFunctionTablePtr.pointee.heapEnd = heapStart
-                    }
-
-                    // Initialize memory protection page maps for bounds checking
-                    // Per PVM spec pvm.tex lines 137-147: memory access must be validated
-                    if let stdMem = initialMemory as? StandardMemory {
-                        // Allocate 128KB bitmaps for page-level access control
-                        // Each bitmap has 2^20 bits (1 bit per 4KB page for 2^32 address space)
-                        let pageSize = UInt32(config.pvmMemoryPageSize) // 4096 bytes per page
-
-                        // Thread-safe: Each ExecutorBackendJIT instance has its own RuntimeContext
-                        // No concurrent access to shared resources
-
-                        // Deallocate old bitmaps if they exist
-                        context.readMapBitmap?.deallocate()
-                        context.writeMapBitmap?.deallocate()
-
-                        // Allocate raw memory for bitmaps (stored in instance properties)
-                        context.readMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: context.bitmapSize)
-                        context.writeMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: context.bitmapSize)
-
-                        // Initialize to zero
-                        context.readMapBitmap!.initialize(repeating: 0, count: context.bitmapSize)
-                        context.writeMapBitmap!.initialize(repeating: 0, count: context.bitmapSize)
-
-                        // Initialize readMap based on memory zones
-                        // Per spec pvm.tex lines 770-797:
-                        // - Read-only zone: readable but not writable
-                        // - Heap zone: readable and writable
-                        // - Stack zone: readable and writable
-                        // - Argument zone: read-only
-                        for zone in stdMem.allZones {
-                            let zoneStartPage = zone.startAddress / pageSize
-                            // Fixed: Use (endAddress - 1) to handle page-aligned zones correctly
-                            let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
-
-                            for page in zoneStartPage ..< zoneEndPage {
-                                let byteIndex = Int(page / 8)
-                                let bitIndex = page % 8
-                                context.readMapBitmap![byteIndex] |= UInt8(1 << bitIndex)
-                            }
-                        }
-
-                        for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo] {
-                            let zoneStartPage = zone.startAddress / pageSize
-                            // Fixed: Use (endAddress - 1) to handle page-aligned zones correctly
-                            let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
-
-                            for page in zoneStartPage ..< zoneEndPage {
-                                let byteIndex = Int(page / 8)
-                                let bitIndex = page % 8
-                                context.writeMapBitmap![byteIndex] |= UInt8(1 << bitIndex)
-                            }
-                        }
-
-                        // Store bitmap pointers in JITHostFunctionTable
-                        context.jitHostFunctionTablePtr.pointee.readMap = context.readMapBitmap
-                        context.jitHostFunctionTablePtr.pointee.writeMap = context.writeMapBitmap
-
-                        logger.debug("Initialized page maps: \(context.bitmapSize) bytes each")
-                    } else {
-                        // No memory protection available (should not happen)
-                        context.jitHostFunctionTablePtr.pointee.readMap = nil
-                        context.jitHostFunctionTablePtr.pointee.writeMap = nil
-                        logger.warning("StandardMemory not available - memory protection disabled")
-                    }
-
-                    // Execute the JIT-compiled function while jumpTableData pointer is valid
-                    // The JIT function will use our context.syncHostCallHandler via the C trampoline
-                    return try jitExecutor.execute(
-                        functionPtr: compiledFuncPtr,
-                        registers: &registers,
-                        jitMemorySize: totalMemorySize,
-                        gas: &currentGas,
-                        initialPC: pc,
-                        invocationContext: invocationContextPointer,
-                        initialMemory: initialMemory,
-                        memoryLayout: memoryLayout,
-                    )
-                }
-                // Assign values from first execution path
-                exitReason = er
-                memoryInfo = mi
-                memoryBuffer = mi.pointer
-            } else {
-                // No jump table available
-                context.jitHostFunctionTablePtr.pointee.jumpTableData = nil
-                context.jitHostFunctionTablePtr.pointee.jumpTableSize = 0
-                context.jitHostFunctionTablePtr.pointee.jumpTableEntrySize = 0
-                context.jitHostFunctionTablePtr.pointee.jumpTableEntriesCount = 0
-                context.jitHostFunctionTablePtr.pointee.alignmentFactor = UInt32(config.pvmDynamicAddressAlignmentFactor)
-
-                // CRITICAL FIX: Initialize heapEnd for JIT sbrk instruction
-                // Get initial heap end from StandardMemory to match interpreter behavior
-                if let stdMem = initialMemory as? StandardMemory {
-                    context.jitHostFunctionTablePtr.pointee.heapEnd = stdMem.heapEnd
-
-                    // Initialize memory protection page maps for bounds checking
-                    // Per PVM spec pvm.tex lines 137-147: memory access must be validated
-                    let pageSize = UInt32(config.pvmMemoryPageSize) // 4096 bytes per page
-
-                    // Deallocate old bitmaps if they exist
-                    context.readMapBitmap?.deallocate()
-                    context.writeMapBitmap?.deallocate()
-
-                    // Allocate raw memory for bitmaps (stored in instance properties)
-                    context.readMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: context.bitmapSize)
-                    context.writeMapBitmap = UnsafeMutablePointer<UInt8>.allocate(capacity: context.bitmapSize)
-
-                    // Initialize to zero
-                    context.readMapBitmap!.initialize(repeating: 0, count: context.bitmapSize)
-                    context.writeMapBitmap!.initialize(repeating: 0, count: context.bitmapSize)
-
-                    // Initialize readMap based on memory zones
-                    // Per spec pvm.tex lines 770-797:
-                    // - Read-only zone: readable but not writable
-                    // - Heap zone: readable and writable
-                    // - Stack zone: readable and writable
-                    // - Argument zone: read-only
-                    for zone in stdMem.allZones {
-                        let zoneStartPage = zone.startAddress / pageSize
-                        let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
-
-                        for page in zoneStartPage ..< zoneEndPage {
-                            let byteIndex = Int(page / 8)
-                            let bitIndex = page % 8
-                            context.readMapBitmap![byteIndex] |= UInt8(1 << bitIndex)
-                        }
-                    }
-
-                    for zone in [stdMem.heapZoneInfo, stdMem.stackZoneInfo] {
-                        let zoneStartPage = zone.startAddress / pageSize
-                        let zoneEndPage = (zone.endAddress - 1) / pageSize + 1
-
-                        for page in zoneStartPage ..< zoneEndPage {
-                            let byteIndex = Int(page / 8)
-                            let bitIndex = page % 8
-                            context.writeMapBitmap![byteIndex] |= UInt8(1 << bitIndex)
-                        }
-                    }
-
-                    // Store bitmap pointers in JITHostFunctionTable
-                    context.jitHostFunctionTablePtr.pointee.readMap = context.readMapBitmap
-                    context.jitHostFunctionTablePtr.pointee.writeMap = context.writeMapBitmap
-
-                    logger.debug("Initialized page maps: \(context.bitmapSize) bytes each")
-                } else {
-                    // Fallback: use heap zone start address from config
-                    // This should not happen in normal operation
-                    logger.error("initialMemory is not StandardMemory, using default heapEnd")
-                    let ZZ = UInt32(config.pvmProgramInitZoneSize)
-                    let Z = StandardProgram.alignToZoneSize
-                    let heapStart = 2 * ZZ + Z(UInt32(standardProgram.code.code.count), config)
-                    context.jitHostFunctionTablePtr.pointee.heapEnd = heapStart
-
-                    // No memory protection available
-                    context.jitHostFunctionTablePtr.pointee.readMap = nil
-                    context.jitHostFunctionTablePtr.pointee.writeMap = nil
-                    logger.warning("StandardMemory not available - memory protection disabled")
-                }
-
-                // Execute without jump table
-                let (er, mi) = try jitExecutor.execute(
-                    functionPtr: compiledFuncPtr,
-                    registers: &registers,
-                    jitMemorySize: totalMemorySize,
-                    gas: &currentGas,
-                    initialPC: pc,
-                    invocationContext: invocationContextPointer,
-                    initialMemory: initialMemory,
-                    memoryLayout: memoryLayout,
-                )
-                // Assign values from second execution path
-                exitReason = er
-                memoryInfo = mi
-                memoryBuffer = mi.pointer
-            }
-
-            // Ensure memory is deallocated exactly once using defer
-            defer {
-                memoryInfo.deallocate()
-            }
-
-            // Clear the invocation context reference and jump table data after execution
-            // The jumpTableData pointer was only valid within the withUnsafeBytes block above
-            context.jitHostFunctionTablePtr.pointee.invocationContext = nil
-            context.jitHostFunctionTablePtr.pointee.jumpTableData = nil
-            context.jitHostFunctionTablePtr.pointee.jumpTableSize = 0
-            context.jitHostFunctionTablePtr.pointee.jumpTableEntrySize = 0
-            context.jitHostFunctionTablePtr.pointee.jumpTableEntriesCount = 0
-            context.jitHostFunctionTablePtr.pointee.alignmentFactor = 0
+            context.prepareMemory(layout: memoryLayout, pageSize: UInt32(config.pvmMemoryPageSize))
+            let (exitReason, memoryInfo) = try jitExecutor.execute(
+                functionPtr: compiledFuncPtr,
+                registers: &registers,
+                jitMemorySize: totalMemorySize,
+                gas: &currentGas,
+                initialPC: pc,
+                invocationContext: UnsafeMutableRawPointer(context.jitHostFunctionTablePtr),
+                memoryLayout: memoryLayout,
+            )
+            defer { memoryInfo.deallocate() }
+            let memoryBuffer = memoryInfo.pointer
 
             // A block that cannot be paid for leaves the gas counter unchanged.
             let gasUsed = gas - currentGas
@@ -923,9 +451,8 @@ final class ExecutorBackendJIT {
                 // Ψ_M returns an empty blob on halt if any part of the range is unreadable.
                 let address = registers[Registers.Index(raw: 7)]
                 let length = registers[Registers.Index(raw: 8)]
-                if length > 0, address < totalMemorySize, length <= UInt64(totalMemorySize) - address,
-                   let readMap = context.readMapBitmap
-                {
+                if length > 0, address < totalMemorySize, length <= UInt64(totalMemorySize) - address {
+                    let readMap = context.readMapBitmap
                     let pageSize = config.pvmMemoryPageSize
                     let pages = Int(address) / pageSize ... Int(address + length - 1) / pageSize
                     let readable = pages.allSatisfy { readMap[$0 / 8] & (1 << ($0 % 8)) != 0 }

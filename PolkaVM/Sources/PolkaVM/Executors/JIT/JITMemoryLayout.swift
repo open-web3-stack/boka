@@ -1,21 +1,7 @@
 // JIT Memory Layout
 //
-// Rebases PolkaVM's sparse memory model into a contiguous flat buffer
-// for efficient JIT compilation and execution.
-//
-// PolkaVM Memory Layout (sparse):
-// - Read-only zone: 0x00010000 (65536)
-// - Heap zone: 0x00020000+ (variable)
-// - Stack zone: 0xFF000000-0xFF800000 (~4GB)
-// - Argument zone: 0xFF800000+
-//
-// JIT Memory Layout (contiguous):
-// - Read-only zone: offset 0x00000000
-// - Heap zone: offset 0x00010000
-// - Stack zone: offset 0x00020000
-// - Argument zone: offset 0x00030000
-//
-// This reduces memory from 4GB to ~256KB for typical programs.
+// Native code uses original guest addresses in a sparse mapping. The compact
+// offsets describe the separate, contiguous representation used by translate().
 import Foundation
 
 struct JITMemoryLayout {
@@ -25,6 +11,7 @@ struct JITMemoryLayout {
         let originalBase: UInt32 // Original PolkaVM address
         let size: UInt32
         let data: Data
+        let writable: Bool
 
         /// Check if an address belongs to this zone
         func contains(_ address: UInt32) -> Bool {
@@ -45,6 +32,7 @@ struct JITMemoryLayout {
 
     /// Exclusive end of the sparse mapping used by native code at original guest addresses.
     let mappedSize: UInt32
+    let memory: StandardMemory
 
     /// Create memory layout from StandardProgram
     ///
@@ -57,6 +45,7 @@ struct JITMemoryLayout {
         guard let memory = standardProgram.initialMemory as? StandardMemory else {
             throw JITMemoryLayoutError.memoryLayoutExtractionFailed("Not StandardMemory")
         }
+        self.memory = memory
 
         var extractedZones: [Zone] = []
         var currentOffset: UInt32 = 0
@@ -68,6 +57,7 @@ struct JITMemoryLayout {
             originalBase: readOnlyInfo.startAddress,
             size: readOnlyInfo.endAddress - readOnlyInfo.startAddress,
             data: readOnlyInfo.data,
+            writable: false,
         )
         extractedZones.append(readOnlyZone)
         currentOffset = Self.alignToZoneSize(size: currentOffset + readOnlyZone.size, config: config)
@@ -79,6 +69,7 @@ struct JITMemoryLayout {
             originalBase: heapInfo.startAddress,
             size: heapInfo.endAddress - heapInfo.startAddress,
             data: heapInfo.data,
+            writable: true,
         )
         extractedZones.append(heapZone)
         currentOffset = Self.alignToZoneSize(size: currentOffset + heapZone.size, config: config)
@@ -90,6 +81,7 @@ struct JITMemoryLayout {
             originalBase: stackInfo.startAddress,
             size: stackInfo.endAddress - stackInfo.startAddress,
             data: stackInfo.data,
+            writable: true,
         )
         extractedZones.append(stackZone)
         currentOffset = Self.alignToZoneSize(size: currentOffset + stackZone.size, config: config)
@@ -102,6 +94,7 @@ struct JITMemoryLayout {
             originalBase: argumentInfo.startAddress,
             size: argumentInfo.endAddress - argumentInfo.startAddress,
             data: argumentInfo.data,
+            writable: false,
         )
         extractedZones.append(argumentZone)
 

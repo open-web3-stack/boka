@@ -112,7 +112,7 @@ final class JITCompiler {
     }
 
     /// Get the runtime context wrapper for this compiler
-    /// Used by ExecutorBackendJIT to retrieve dispatcher tables
+    /// The executor releases compiled functions through their owning runtime.
     func getRuntimeContext() -> JITRuntimeContext {
         runtimeContext
     }
