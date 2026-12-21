@@ -474,77 +474,42 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             continue;
         }
 
-        {
-            const bool conditional = (opcode >= 81 && opcode <= 90) || (opcode >= 170 && opcode <= 175);
-            const bool staticJump = opcode == 40;
-            if (conditional || staticJump || opcode == 1) {
-                const uint32_t target = opcode == 1 ? pc + instrSize : getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-                if (!gasCosts.at(target) || (conditional && !gasCosts.at(pc + instrSize))) {
-                    a.jmp(panicLabel);
-                    pc += instrSize;
-                    continue;
-                }
-            }
-        }
-
         // Variable to track if we handled this instruction (for PC advancement)
         instructionHandled = false;
 
-        // Handle control flow instructions with labels
-        if (opcode_is(opcode, Opcode::Jump)) {
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            // CRITICAL: Only compile jump if target was validated in pre-pass
-            // If target is beyond code size or not a jump target, fall through
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
-                a.jmp(panicLabel);
-                goto next_instruction;
-            }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "x86_64");
-            jit_emit_jump_labeled(&a, "x86_64", targetLabel);
+        const bool conditional = (opcode >= 81 && opcode <= 90) || (opcode >= 170 && opcode <= 175);
+        if (opcode == 1) {
+            if (!gasCosts.at(pc + instrSize)) a.jmp(panicLabel);
             goto next_instruction;
         }
-
-        if (opcode_is(opcode, Opcode::BranchEq)) {
-            const uint8_t packed = instrSize > 1 ? codeBuffer[pc + 1] : 0;
-            uint8_t reg1 = std::min(uint8_t(packed & 15), uint8_t(12));
-            uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            // CRITICAL: Only compile branch if target was validated in pre-pass
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
+        if (conditional || opcode_is(opcode, Opcode::Jump)) {
+            const uint32_t target = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
+            if (!gasCosts.at(target) || (conditional && !gasCosts.at(pc + instrSize))) {
                 a.jmp(panicLabel);
                 goto next_instruction;
             }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "x86_64");
-            jit_emit_branch_eq_labeled(&a, "x86_64", reg1, reg2, targetLabel);
-
-            goto next_instruction;
-        }
-
-        if (opcode_is(opcode, Opcode::BranchNe)) {
-            const uint8_t packed = instrSize > 1 ? codeBuffer[pc + 1] : 0;
-            uint8_t reg1 = std::min(uint8_t(packed & 15), uint8_t(12));
-            uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            // CRITICAL: Only compile branch if target was validated in pre-pass
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
-                a.jmp(panicLabel);
+            const auto destination = labelManager.getOrCreateLabel(&a, target, "x86_64");
+            if (!conditional) {
+                a.jmp(destination);
                 goto next_instruction;
             }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "x86_64");
-            jit_emit_branch_ne_labeled(&a, "x86_64", reg1, reg2, targetLabel);
-
+            if (instrSize < 2) return 3;
+            const auto packed = codeBuffer[pc + 1];
+            const unsigned reg = std::min(packed & 15, 12);
+            const unsigned len = std::min((packed >> 4) & 7, 4);
+            if (opcode < 170 && len + 2 > instrSize) return 3;
+            a.mov(rax, qword_ptr(rbx, reg * 8));
+            if (opcode < 170) a.cmp(rax, signedImmediate(codeBuffer + pc + 2, len));
+            else a.cmp(rax, qword_ptr(rbx, std::min(packed >> 4, 12) * 8));
+            using C = x86::CondCode;
+            static constexpr C immediate[] = {C::kE, C::kNE, C::kB, C::kBE, C::kAE, C::kA, C::kL, C::kLE, C::kGE, C::kG};
+            static constexpr C registers[] = {C::kE, C::kNE, C::kB, C::kL, C::kAE, C::kGE};
+            const auto condition = opcode < 170 ? immediate[opcode - 81] : registers[opcode - 170];
+            a.j(condition, destination);
             goto next_instruction;
         }
 
         if (opcode_is(opcode, Opcode::LoadImmJump)) {
-            fprintf(stderr, "[JIT] LoadImmJump at PC %u: opcode=0x%02x, byte1=0x%02x\n", pc, opcode, codeBuffer[pc + 1]);
-
             // Per spec pvm.tex section 5.10: [opcode][r_A | l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
             uint8_t byte1 = codeBuffer[pc + 1];
             uint8_t destReg = byte1 & 0x0F;  // r_A (lower 4 bits)
@@ -688,9 +653,6 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             a.jmp(epilogueLabel);
             goto next_instruction;
         }
-
-        // Opcode 1 (Halt/Fallthrough) is handled as normal instruction - just continues execution
-        // Per spec, executing past program end will hit implicit Trap instructions
 
         {
             MemoryOp mem;

@@ -52,4 +52,12 @@ struct JITOperandTests {
         let load = [UInt8(20), 2] + withUnsafeBytes(of: value.littleEndian) { Array($0) }
         try await compare([load, [51, 3, 0xff], [UInt8(opcode), 0x32, 2], [50, 0]])
     }
+
+    @Test(arguments: Array(81 ... 90) + Array(170 ... 175))
+    func conditionalBranches(opcode: UInt8) async throws {
+        for rhs in [UInt8(0xff), 0, 1, 3] {
+            let branch: [UInt8] = opcode < 170 ? [opcode, 0x12, rhs, 9] : [opcode, 0x32, 8]
+            try await compare([[51, 2, 1], [51, 3, rhs], branch, [51, 4, 41], [50, 0], [51, 4, 42], [50, 0]])
+        }
+    }
 }

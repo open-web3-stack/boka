@@ -419,60 +419,40 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         if (opcode == 2) continue; // unlikely is a metered no-op
 
         const bool conditional = (opcode >= 81 && opcode <= 90) || (opcode >= 170 && opcode <= 175);
-        const bool staticJump = opcode == 40;
-        if (conditional || staticJump || opcode == 1) {
-            const uint32_t target = opcode == 1 ? pc + instrSize : getJumpTarget(codeBuffer, pc, instrSize, codeSize);
+        if (opcode == 1) {
+            if (!gasCosts.at(pc + instrSize)) a.b(panicLabel);
+            continue;
+        }
+
+        if (conditional || opcode_is(opcode, Opcode::Jump)) {
+            const uint32_t target = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
             if (!gasCosts.at(target) || (conditional && !gasCosts.at(pc + instrSize))) {
                 a.b(panicLabel);
                 continue;
             }
-        }
-
-        // Handle control flow instructions with labels
-        if (opcode_is(opcode, Opcode::Jump)) {
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
-                a.b(panicLabel);
+            const auto destination = labelManager.getOrCreateLabel(&a, target, "aarch64");
+            if (!conditional) {
+                a.b(destination);
                 continue;
             }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "aarch64");
-            jit_emit_jump_labeled(&a, "aarch64", targetLabel);
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::BranchEq)) {
-            const uint8_t packed = instrSize > 1 ? codeBuffer[pc + 1] : 0;
-            uint8_t reg1 = std::min(uint8_t(packed & 15), uint8_t(12));
-            uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
-                a.b(panicLabel);
-                continue;
-            }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "aarch64");
-            jit_emit_branch_eq_labeled(&a, "aarch64", reg1, reg2, targetLabel);
-
-            continue;
-        }
-
-        if (opcode_is(opcode, Opcode::BranchNe)) {
-            const uint8_t packed = instrSize > 1 ? codeBuffer[pc + 1] : 0;
-            uint8_t reg1 = std::min(uint8_t(packed & 15), uint8_t(12));
-            uint8_t reg2 = std::min(uint8_t(packed >> 4), uint8_t(12));
-            uint32_t targetPC = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-
-            if (targetPC >= codeSize || !cfg.isJumpTarget(targetPC)) {
-                a.b(panicLabel);
-                continue;
-            }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "aarch64");
-            jit_emit_branch_ne_labeled(&a, "aarch64", reg1, reg2, targetLabel);
-
+            if (instrSize < 2) return 3;
+            const auto packed = codeBuffer[pc + 1];
+            const unsigned reg = std::min(packed & 15, 12);
+            const unsigned len = std::min((packed >> 4) & 7, 4);
+            if (opcode < 170 && len + 2 > instrSize) return 3;
+            a.ldr(x0, ptr(x19, reg * 8));
+            if (opcode < 170) a.mov(x1, int64_t(signedImmediate(codeBuffer + pc + 2, len)));
+            else a.ldr(x1, ptr(x19, std::min(packed >> 4, 12) * 8));
+            a.cmp(x0, x1);
+            using C = a64::CondCode;
+            static constexpr C immediate[] = {C::kEQ, C::kNE, C::kLO, C::kLS, C::kHS, C::kHI, C::kLT, C::kLE, C::kGE, C::kGT};
+            static constexpr C registers[] = {C::kEQ, C::kNE, C::kLO, C::kLT, C::kHS, C::kGE};
+            const auto condition = opcode < 170 ? immediate[opcode - 81] : registers[opcode - 170];
+            // A conditional branch has a smaller range than an unconditional branch.
+            const auto next = a.new_label();
+            a.b(negate_cond(condition), next);
+            a.b(destination);
+            a.bind(next);
             continue;
         }
 
@@ -600,9 +580,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             a.b(epilogueLabel);
             continue;
         }
-
-        // Opcode 1 (Halt/Fallthrough) is handled as normal instruction - just continues execution
-        // Per spec, executing past program end will hit implicit Trap instructions
 
         MemoryOp mem;
         if (MemoryOp::decode(codeBuffer + pc, instrSize, mem)) {

@@ -81,6 +81,22 @@ struct InvokePVMTests {
         #expect(result.2 == Data([42]))
     }
 
+    @Test func aliasedDynamicJumpUsesOriginalRegister() async {
+        // r8 starts at the input length. Jump via 3 - 1, then return one byte.
+        let code = Data([1, 1, 7, 5, 180, 0x88, 1, 1, 0xff, 50, 0, 0x21])
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code)
+        func run(_ mode: ExecutionMode) async -> (ExitReason, Gas, Data?) {
+            await invokePVM(config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                            gas: Gas(1000), argumentData: Data([42, 43, 44]), ctx: nil)
+        }
+        let reference = await run([])
+        let result = await run(.jit)
+        #expect(reference.0 == .halt)
+        #expect(result.0 == reference.0)
+        #expect(result.1 == reference.1)
+        #expect(result.2 == Data([42]))
+    }
+
     @Test(arguments: [
         // Read a byte of input into r8, which sets the return length.
         ([124, 0x78], true),
