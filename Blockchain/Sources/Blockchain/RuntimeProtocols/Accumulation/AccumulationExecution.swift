@@ -1,4 +1,5 @@
 import Codec
+import PolkaVM
 import TracingUtils
 import Utils
 
@@ -430,6 +431,7 @@ extension Accumulation {
         timeslot: TimeslotIndex,
         prevTimeslot: TimeslotIndex,
         entropy: Data32,
+        executionMode: ExecutionMode = [],
     ) async throws -> (root: Data32, [Commitment], AccumulationStats) {
         let index = Int(timeslot) %% config.value.epochLength
 
@@ -454,6 +456,7 @@ extension Accumulation {
             registrar: privilegedServices.registrar,
             alwaysAcc: privilegedServices.alwaysAcc,
             entropy: entropy,
+            executionMode: executionMode,
         )
 
         let accumulateOutput = try await execution(

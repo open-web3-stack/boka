@@ -102,16 +102,17 @@ final class JITExecutor {
         jitMemorySize: UInt32,
         gas: inout Gas,
         initialPC: UInt32,
-        invocationContext: UnsafeMutableRawPointer?,
+        invocationContext: JITExecutionContext?,
         initialMemory: (any Memory)? = nil,
         memoryLayout: JITMemoryLayout? = nil,
     ) throws -> (ExitReason, MemoryAllocationInfo) {
+        if let memoryLayout, memoryLayout.mappedSize > jitMemorySize {
+            throw JITError.memoryAllocationFailed
+        }
         // Create a flat memory buffer for the JIT execution
         logger.debug("Setting up JIT execution environment")
 
-        // Prepare VM memory
-        // Use compact layout: allocate only what's needed, but use original addresses
-        // This means buffer[0xFF000000] actually needs to exist!
+        // Reserve the guest address range. Only pages touched by the VM need physical memory.
         let memoryBuffer: UnsafeMutablePointer<UInt8>
         let usesMmap: Bool
 
@@ -172,7 +173,7 @@ final class JITExecutor {
 
             // Copy zones using layout for efficient initialization
             var totalCopied = 0
-            for zone in layout.zones {
+            for zone in layout.zones where zone.size > 0 {
                 logger.debug("  Zone: base=0x\(String(zone.originalBase, radix: 16)), size=\(zone.size), dataCount=\(zone.data.count)")
 
                 let zoneBase = memoryBuffer.advanced(by: Int(zone.originalBase))
@@ -260,11 +261,10 @@ final class JITExecutor {
         logger.debug("Executing JIT-compiled function with initial PC: \(initialPC), Gas: \(gas.value)")
         logger.debug("JIT memory size: \(jitMemorySize), memoryBuffer: \(memoryBuffer)")
 
-        var exitCode: Int32
         var gasValue = gas.value // Local copy since we can't modify gas.value directly
 
         // Use withUnsafeMutableRegistersPointer to safely get a pointer to register values
-        exitCode = registers.withUnsafeMutableRegistersPointer { regPtr in
+        let result = registers.withUnsafeMutableRegistersPointer { regPtr in
             // Create a type for the compiled function matching the expected C ABI
             typealias JITCompiledFunction = @convention(c) (
                 UnsafeMutablePointer<UInt64>, // VM registers array
@@ -273,7 +273,7 @@ final class JITExecutor {
                 UnsafeMutablePointer<UInt64>, // VM gas counter
                 UInt32, // Initial PC
                 UnsafeMutableRawPointer?, // Context pointer
-            ) -> Int32
+            ) -> UInt64
 
             // Cast the raw function pointer to the expected type
             let compiledFunc = unsafeBitCast(functionPtr, to: JITCompiledFunction.self)
@@ -285,14 +285,15 @@ final class JITExecutor {
                 jitMemorySize,
                 &gasValue,
                 initialPC,
-                invocationContext,
+                invocationContext.map { UnsafeMutableRawPointer($0.jitHostFunctionTablePtr) },
             )
         }
 
         // Create a new Gas instance with updated value
         gas = Gas(gasValue)
 
-        // Convert exit code to ExitReason
+        // Native faults carry the page address above the 32-bit exit code.
+        let exitCode = Int32(truncatingIfNeeded: result)
         logger.debug("JIT execution completed with exit code: \(exitCode)")
 
         // Translate exit code to ExitReason
@@ -309,20 +310,13 @@ final class JITExecutor {
                 logger.error("JIT returned exit code 2 (fallback deprecated) - treating as panic")
                 exitReason = .panic(.trap)
             case .pageFault:
-                // Page fault from bounds checking
-                // For a page fault, we would need to extract the faulting address from registers
-                let r0Value = UInt32(truncatingIfNeeded: registers[Registers.Index(raw: 0)])
-                logger.error("JIT page fault: R0 = 0x\(String(r0Value, radix: 16)), gas = \(gas.value)")
-                exitReason = .pageFault(r0Value)
+                exitReason = .pageFault(UInt32(result >> 32))
+            case .invalidDynamicJump:
+                exitReason = .panic(.invalidDynamicJump)
             case .trap:
                 exitReason = .panic(.trap)
-            case .hostRequestedHalt:
-                exitReason = .halt
-            case .hostPageFault:
-                // Page fault from host call - extract faulting address from R0
-                exitReason = .pageFault(UInt32(truncatingIfNeeded: registers[Registers.Index(raw: 0)]))
-            case .gasExhausted:
-                exitReason = .outOfGas
+            case .hostExit:
+                exitReason = invocationContext?.hostExit ?? .panic(.jitExecutionError)
             case .hostFunctionThrewError:
                 // Map to jitExecutionError
                 exitReason = .panic(.jitExecutionError)

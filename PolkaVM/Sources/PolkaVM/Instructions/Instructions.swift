@@ -394,7 +394,7 @@ extension CppHelper.Instructions.StoreImmIndU64: Instruction {
 extension CppHelper.Instructions.LoadImmJump: Instruction {
     public init(data: Data) throws {
         let register = try Registers.Index(r1: data.at(relative: 0))
-        let (value, offset): (UInt32, UInt32) = try Instructions.decodeImmediate2(data, divideBy: 16)
+        let (value, offset): (UInt64, UInt32) = try Instructions.decodeImmediate2(data, divideBy: 16)
         self.init(reg: register, value: value, offset: offset)
     }
 
@@ -1432,7 +1432,7 @@ extension CppHelper.Instructions.LoadImmJumpInd: Instruction {
         let (ra, rb) = try Instructions.decodeRegisters(data)
         // Format (spec A.5.12): [packed_ra_rb][len][immed_X][immed_Y]
         // where len's low 3 bits encode immed_X byte length and immed_Y consumes the remainder.
-        let (value, offset): (UInt32, UInt32) = try Instructions.decodeImmediate2(data, startIdx: 1)
+        let (value, offset): (UInt64, UInt32) = try Instructions.decodeImmediate2(data, startIdx: 1)
         self.init(ra: ra, rb: rb, value: value, offset: offset)
     }
 
