@@ -591,7 +591,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             a.mov(eax, dword_ptr(rbx, src * 8));
             if (offset) a.add(eax, offset);
             if (load) {
-                a.mov(ecx, uint32_t(signedImmediate(args, len)));
+                a.mov(rcx, int64_t(signedImmediate(args, len)));
                 a.mov(qword_ptr(rbx, lowRegister(packed) * 8), rcx);
             }
             a.jmp(dynamicJump);

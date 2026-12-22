@@ -91,6 +91,19 @@ struct JITOperandTests {
         #expect(registers[Registers.Index(raw: test.register)] == 42)
     }
 
+    @Test(arguments: [1, 2, 3, 4])
+    func signedJumpImmediate(width: Int) async throws {
+        // Set the sign bit of each compact width. The static jump targets jump_ind r0.
+        let value = Array(repeating: UInt8(0), count: width - 1) + [0x80]
+        let expected = UInt64.max << (8 * width - 1)
+        let direct: [UInt8] = [80, UInt8(width << 4) | 2] + value + [UInt8(width + 3)]
+        let indirect: [UInt8] = [180, 2, UInt8(width)] + value
+        let a = try await compare([direct, [50, 0]])
+        let b = try await compare([indirect])
+        #expect(a[Registers.Index(raw: 2)] == expected)
+        #expect(b[Registers.Index(raw: 2)] == expected)
+    }
+
     @Test(arguments: Array(100 ... 110) + Array(131 ... 161) + Array(190 ... 230))
     func packedOperands(opcode: Int) async throws {
         for rhs in [UInt8(0), 3, 0xff] {

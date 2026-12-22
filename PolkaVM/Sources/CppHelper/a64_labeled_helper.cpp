@@ -534,12 +534,12 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             uint32_t targetPC = pc + uint32_t(int32_t(jumpOffset));  // Offset is relative
 
             if (!gasCosts.at(targetPC) || !cfg.isJumpTarget(targetPC)) {
-                jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, uint32_t(immediate), panicLabel);
+                jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, immediate, panicLabel);
                 continue;
             }
 
             Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "aarch64");
-            jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, uint32_t(immediate), targetLabel);
+            jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, immediate, targetLabel);
 
             continue;
         }
@@ -561,7 +561,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
                 a.add(w0, w0, w1);
             }
             if (load) {
-                a.mov(w1, uint32_t(signedImmediate(args, len)));
+                a.mov(x1, int64_t(signedImmediate(args, len)));
                 a.str(x1, ptr(x19, lowRegister(packed) * 8));
             }
             a.b(dynamicJump);

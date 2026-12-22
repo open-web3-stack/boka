@@ -136,14 +136,12 @@ bool jit_emit_load_imm_jump_labeled(
     void* _Nonnull assembler,
     const char* _Nonnull target_arch,
     uint8_t dest_reg,
-    uint32_t immediate,
+    uint64_t immediate,
     Label target_label) noexcept
 {
     if (strcmp(target_arch, "x86_64") == 0) {
         auto* a = static_cast<x86::Assembler*>(assembler);
 
-        // Load immediate into destination register (zero-extended)
-        // Use mov to register first to ensure zero-extension (not sign-extension)
         a->mov(x86::rax, immediate);
         a->mov(x86::qword_ptr(x86::rbx, dest_reg * 8), x86::rax);
 
