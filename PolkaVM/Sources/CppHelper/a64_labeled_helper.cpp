@@ -359,6 +359,8 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     Label exitLabel = a.new_label();       // Normal exit (halt) - w0 = 0
     Label panicLabel = a.new_label();      // Panic exit (trap, address < 65536) - w0 = -1
     Label pagefaultLabel = a.new_label();  // Page fault exit (address >= memory_size) - w0 = 3
+    Label secondPageFault = a.new_label();
+    Label invalidDynamicJump = a.new_label();
     Label outOfGasLabel = a.new_label();   // Out of gas exit - w0 = 1
     Label epilogueLabel = a.new_label();   // Epilogue (restore registers and return)
 
@@ -619,13 +621,12 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             }
             a.cmp(w0, 65536);
             a.b_lo(localPanic);
-            if (mem.width > 1) a.add(x1, x0, mem.width - 1);
-            a.cmp(mem.width > 1 ? x1 : x0, x21);
+            a.cmp(w0, w21);
             a.b_hs(localFault);
 
             // Check one permission bit per touched 4 KiB page. x0 remains the guest address.
             a.ldr(x2, ptr(x24, mem.load ? offsetof(JITHostFunctionTable, readMap) : offsetof(JITHostFunctionTable, writeMap)));
-            auto checkPage = [&](const Gp& address) {
+            auto checkPage = [&](const Gp& address, const Label& fault) {
                 a.lsr(x3, address, 15);
                 a.ldrb(w3, ptr(x2, x3));
                 a.ubfx(x4, address, 12, 3);
@@ -633,15 +634,22 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
                 // Test-and-branch has a 32 KiB reach. Keep its target local even for large services.
                 Label permitted = a.new_label();
                 a.tbnz(w3, 0, permitted);
-                a.b(pagefaultLabel);
+                a.b(fault);
                 a.bind(permitted);
             };
-            checkPage(x0);
+            checkPage(x0, pagefaultLabel);
             if (mem.width > 1) {
                 Label samePage = a.new_label();
+                a.add(x1, x0, mem.width - 1);
                 a.eor(w3, w0, w1);
                 a.tbz(w3, 12, samePage);
-                checkPage(x1);
+                // Check the second page only after the first has been permitted.
+                Label inBounds = a.new_label();
+                a.cmp(x1, x21);
+                a.b_lo(inBounds);
+                a.b(secondPageFault);
+                a.bind(inBounds);
+                checkPage(x1, secondPageFault);
                 a.bind(samePage);
             }
 
@@ -779,12 +787,17 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     a.mov(a64::w0, -1);  // Exit code -1 = panic(.trap)
     a.b(epilogueLabel);
 
-    // Bind pagefault label
-    // Note: Faulting address should be in x0 (from bounds checking code)
-    // Save it to VM register R0 before setting exit code
+    a.bind(invalidDynamicJump);
+    a.mov(w0, 4);
+    a.b(epilogueLabel);
+
+    // Return the first inaccessible page in the high word, preserving guest r0.
+    a.bind(secondPageFault);
+    a.mov(x0, x1);
     a.bind(pagefaultLabel);
-    a.str(a64::x0, a64::ptr(a64::x19, 0));  // Save faulting address to VM R0
-    a.mov(a64::w0, 3);   // Exit code 3 = pageFault
+    a.and_(w0, w0, 0xfffff000u);
+    a.lsl(x0, x0, 32);
+    a.orr(x0, x0, 3);
     a.b(epilogueLabel);
 
     // Bind out-of-gas label
@@ -820,24 +833,24 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     if (targetCount) {
         if (alignment > 1) {
             a.tst(w0, alignment - 1);
-            a.b_ne(panicLabel);
+            a.b_ne(invalidDynamicJump);
             a.lsr(w0, w0, __builtin_ctz(alignment));
         }
         a.sub(w0, w0, 1);
         a.mov(w1, uint32_t(targetCount));
         a.cmp(w0, w1);
-        a.b_hs(panicLabel);
+        a.b_hs(invalidDynamicJump);
         a.adr(x1, jumpTable);
         a.lsl(x0, x0, 2);
         a.ldrsw(x0, ptr(x1, x0));
         a.add(x0, x1, x0);
         a.br(x0);
     } else {
-        a.b(panicLabel);
+        a.b(invalidDynamicJump);
     }
     a.bind(jumpTable);
     for (size_t i = 0; i < targetCount; ++i) {
-        const Label target = labelManager.isLabelDefined(targets[i]) ? labelManager.getLabel(targets[i]) : panicLabel;
+        const Label target = labelManager.isLabelDefined(targets[i]) ? labelManager.getLabel(targets[i]) : invalidDynamicJump;
         if (a.embed_label_delta(target, jumpTable, 4) != kErrorOk) return 3;
     }
 

@@ -27,7 +27,7 @@ public func invokePVM(
             )
 
             switch result.exitReason {
-            case .pageFault:
+            case .pageFault, .panic(.invalidDynamicJump), .panic(.invalidBranch):
                 return (.panic(.trap), result.gasUsed, nil)
             default:
                 return (result.exitReason, result.gasUsed, result.outputData)

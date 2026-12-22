@@ -5,6 +5,55 @@ import Utils
 
 @Suite(.serialized)
 struct JITOperandTests {
+    @Test(arguments: [
+        // Load from the guard page, store to read-only input, then cross the input boundary.
+        ([124, 0x72, 0xff], -4096),
+        ([120, 0x72, 7], 0),
+        ([130, 0x72, 0xff, 0x0f], 4096),
+        ([123, 0x72, 0xff, 0x0f], 0),
+    ])
+    func faultPreservesRegisters(_ test: (instruction: [UInt8], pageOffset: Int)) async throws {
+        let count = test.instruction.count
+        let code = [0, 0, UInt8(count + 2)] + test.instruction + [50, 0, 1 | (1 << count)]
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data(code))
+        let config = DefaultPvmConfig()
+        let input = Data([1, 2])
+        let state = try VMStateInterpreter(standardProgramBlob: blob, pc: 0, gas: Gas(1000), argumentData: input)
+        let exit = await Engine(config: config).execute(state: state)
+        let result = await Executor(config: config).execute(blob: blob, pc: 0, gas: Gas(1000), argumentData: input, ctx: nil)
+        #expect(exit == .pageFault(UInt32(config.pvmProgramInitInputStartAddress + test.pageOffset)))
+        #expect(result.exitReason == exit)
+        #expect(result.finalRegisters == state.getRegisters())
+        #expect(result.gasUsed == Gas(1000) - Gas(state.getGas()))
+    }
+
+    @Test(arguments: [ExitReason.panic(.trap), .panic(.invalidBranch), .pageFault(0x10000)])
+    func hostExit(_ reason: ExitReason) async {
+        struct Context: InvocationContext {
+            var context: Void = ()
+            let reason: ExitReason
+
+            func dispatch(index _: UInt32, state _: VMState) async -> ExecOutcome {
+                .exit(reason)
+            }
+        }
+
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data([0, 0, 4, 10, 7, 50, 0, 5]))
+        let result = await Executor(config: DefaultPvmConfig()).execute(
+            blob: blob, pc: 0, gas: Gas(1000), argumentData: nil, ctx: Context(reason: reason),
+        )
+        #expect(result.exitReason == reason)
+    }
+
+    @Test(arguments: [0, 1, 2, 4])
+    func invalidDynamicJump(address: UInt8) async {
+        // The single table entry points inside load_imm.
+        let code = Data([1, 1, 5, 1, 51, 2, address, 50, 2, 9])
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: code)
+        let result = await Executor(config: DefaultPvmConfig()).execute(blob: blob, pc: 0, gas: Gas(1000), argumentData: nil, ctx: nil)
+        #expect(result.exitReason == .panic(.invalidDynamicJump))
+    }
+
     private func compare(_ instructions: [[UInt8]]) async throws {
         let bytes = instructions.flatMap { $0 }
         var mask = Data(count: (bytes.count + 7) / 8)

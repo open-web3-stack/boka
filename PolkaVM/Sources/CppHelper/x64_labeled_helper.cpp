@@ -386,6 +386,8 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     Label exitLabel = a.new_label();       // Normal exit (halt) - eax = 0
     Label panicLabel = a.new_label();      // Panic exit (trap, address < 65536) - eax = -1
     Label pagefaultLabel = a.new_label();  // Page fault exit (address >= memory_size) - eax = 3
+    Label secondPageFault = a.new_label();
+    Label invalidDynamicJump = a.new_label();
     Label outOfGasLabel = a.new_label();   // Out of gas exit - eax = 1
     Label unsupportedLabel = a.new_label();// Unsupported instruction - exit to interpreter - eax = 2
     Label epilogueLabel = a.new_label();
@@ -627,19 +629,9 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
             a.call(x86::rax);
             a.add(rsp, 8);
 
-            // Check result (eax contains error code or return value)
-            // Any value >= 0xFFFF_FFFA is an error (hostRequestedHalt, pageFault, gasExhausted,
-            // internalError, hostFunctionNotFound, hostFunctionThrewError, etc.)
-            a.cmp(x86::eax, 0xFFFFFFFA);
-            // Jump directly to epilogue to preserve error code in eax
-            // This allows specific error codes to propagate:
-            // - 0xFFFFFFFA (4294967290) = hostRequestedHalt
-            // - 0xFFFFFFFB (4294967291) = pageFault
-            // - 0xFFFFFFFC (4294967292) = gasExhausted
-            // - 0xFFFFFFFD (4294967293) = internalError
-            // - 0xFFFFFFFE (4294967294) = hostFunctionNotFound
-            // - 0xFFFFFFFF (4294967295) = hostFunctionThrewError
-            a.jae(epilogueLabel);  // Jump if above or equal (error range) - preserves eax
+            // Zero resumes the guest. Any other status returns to the executor.
+            a.test(eax, eax);
+            a.jnz(epilogueLabel);
 
             goto next_instruction;
         }
@@ -662,8 +654,7 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
                 }
                 a.cmp(eax, 65536);
                 a.jb(panicLabel);
-                if (mem.width > 1) a.lea(rcx, ptr(rax, mem.width - 1));
-                a.cmp(mem.width > 1 ? rcx : rax, r13);
+                a.cmp(eax, r13d);
                 a.jae(pagefaultLabel);
 
                 a.mov(r10, qword_ptr(rbp, mem.load ? offsetof(JITHostFunctionTable, readMap) : offsetof(JITHostFunctionTable, writeMap)));
@@ -673,11 +664,15 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
                 a.jnc(pagefaultLabel);
                 if (mem.width > 1) {
                     Label samePage = a.new_label();
-                    a.shr(ecx, 12);
-                    a.cmp(edx, ecx);
+                    a.lea(rcx, ptr(rax, mem.width - 1));
+                    a.mov(r11, rcx);
+                    a.shr(r11, 12);
+                    a.cmp(edx, r11d);
                     a.je(samePage);
-                    a.bt(dword_ptr(r10), ecx);
-                    a.jnc(pagefaultLabel);
+                    a.cmp(rcx, r13);
+                    a.jae(secondPageFault);
+                    a.bt(dword_ptr(r10), r11d);
+                    a.jnc(secondPageFault);
                     a.bind(samePage);
                 }
                 if (mem.load) {
@@ -814,12 +809,17 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     a.mov(x86::eax, -1);  // Exit code -1 = panic(.trap)
     a.jmp(epilogueLabel);
 
-    // Bind pagefault label
-    // Note: Faulting address should be in eax (from bounds checking code)
-    // Save it to VM register R0 before setting exit code
+    a.bind(invalidDynamicJump);
+    a.mov(eax, 4);
+    a.jmp(epilogueLabel);
+
+    // Return the first inaccessible page in the high word, preserving guest r0.
+    a.bind(secondPageFault);
+    a.mov(eax, ecx);
     a.bind(pagefaultLabel);
-    a.mov(x86::qword_ptr(x86::rbx, 0), x86::rax);  // Save faulting address to VM R0
-    a.mov(x86::eax, 3);   // Exit code 3 = pageFault
+    a.and_(eax, 0xfffff000u);
+    a.shl(rax, 32);
+    a.or_(rax, 3);
     a.jmp(epilogueLabel);
 
     // Bind out-of-gas label
@@ -859,22 +859,22 @@ extern "C" int32_t compilePolkaVMCode_x64_labeled(
     if (targetCount) {
         if (alignment > 1) {
             a.test(eax, alignment - 1);
-            a.jnz(panicLabel);
+            a.jnz(invalidDynamicJump);
             a.shr(eax, __builtin_ctz(alignment));
         }
         a.dec(eax);
         a.cmp(eax, uint32_t(targetCount));
-        a.jae(panicLabel);
+        a.jae(invalidDynamicJump);
         a.lea(rcx, ptr(jumpTable));
         a.movsxd(rax, dword_ptr(rcx, rax, 2));
         a.add(rax, rcx);
         a.jmp(rax);
     } else {
-        a.jmp(panicLabel);
+        a.jmp(invalidDynamicJump);
     }
     a.bind(jumpTable);
     for (size_t i = 0; i < targetCount; ++i) {
-        const Label target = labelManager.isLabelDefined(targets[i]) ? labelManager.getLabel(targets[i]) : panicLabel;
+        const Label target = labelManager.isLabelDefined(targets[i]) ? labelManager.getLabel(targets[i]) : invalidDynamicJump;
         if (a.embed_label_delta(target, jumpTable, 4) != kErrorOk) return 3;
     }
 

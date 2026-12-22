@@ -91,7 +91,8 @@ private func dispatchHostCall_C_Trampoline(
 /// Execution context that holds all mutable state for a single JIT execution.
 /// Each call to executeSynchronous creates its own context instance, isolating state
 /// between concurrent executions and eliminating race conditions.
-private final class JITExecutionContext {
+final class JITExecutionContext {
+    var hostExit: ExitReason?
     /// Host function table (heap-allocated for C++ interop)
     let jitHostFunctionTablePtr: UnsafeMutablePointer<JITHostFunctionTable>
 
@@ -407,23 +408,14 @@ final class ExecutorBackendJIT {
                     switch result {
                     case .continued:
                         return 0
+                    case let .exit(.hostCall(nestedIndex)):
+                        logger.error("Nested host calls not supported: \(nestedIndex)")
+                        return JITHostCallError.hostFunctionThrewError.rawValue
                     case let .exit(reason):
-                        switch reason {
-                        case .halt:
-                            return JITHostCallError.hostRequestedHalt.rawValue
-                        case .outOfGas:
-                            // Host charges can overdraw the signed counter. Ψ_M caps usage at the budget.
-                            if vmState.getGas() < GasInt(0) { guestGasPtr.pointee = 0 }
-                            return JITHostCallError.gasExhausted.rawValue
-                        case let .hostCall(nestedIndex):
-                            logger.error("Nested host calls not supported: \(nestedIndex)")
-                            return JITHostCallError.hostFunctionThrewError.rawValue
-                        case let .pageFault(address):
-                            logger.error("Page fault at address \(address)")
-                            return JITHostCallError.pageFault.rawValue
-                        case .panic:
-                            return JITHostCallError.hostFunctionThrewError.rawValue
-                        }
+                        // Host charges can overdraw the signed counter. Ψ_M caps usage at the budget.
+                        if vmState.getGas() < GasInt(0) { guestGasPtr.pointee = 0 }
+                        context.hostExit = reason
+                        return JITHostCallError.hostExit.rawValue
                     }
                 }
             }
@@ -435,7 +427,7 @@ final class ExecutorBackendJIT {
                 jitMemorySize: totalMemorySize,
                 gas: &currentGas,
                 initialPC: pc,
-                invocationContext: UnsafeMutableRawPointer(context.jitHostFunctionTablePtr),
+                invocationContext: context,
                 memoryLayout: memoryLayout,
             )
             defer { memoryInfo.deallocate() }
@@ -537,12 +529,6 @@ enum JITHostCallError: UInt32 {
     /// Indicates that the registered host function was called but threw a Swift error during its execution.
     case hostFunctionThrewError = 0xFFFF_FFFD
 
-    /// Indicates that the VM ran out of gas during host function execution
-    case gasExhausted = 0xFFFF_FFFC
-
-    /// Indicates that a page fault occurred during host function execution
-    case pageFault = 0xFFFF_FFFB
-
-    /// Indicates that the host function requested the VM to halt
-    case hostRequestedHalt = 0xFFFF_FFFA
+    /// The host stored its exact exit reason in the current execution context.
+    case hostExit = 0xFFFF_FFFA
 }
