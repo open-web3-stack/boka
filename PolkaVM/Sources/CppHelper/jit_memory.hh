@@ -1,20 +1,8 @@
 #pragma once
 
-#include "opcodes.hh"
-#include <algorithm>
-#include <cstdint>
+#include "jit_operands.hh"
 
 namespace JIT {
-
-// PVM immediates are signed and may use fewer than four octets.
-inline int32_t signedImmediate(const uint8_t* bytes, uint32_t length) {
-    length = std::min(length, 4u);
-    if (!length) return 0;
-    uint32_t value = 0;
-    for (uint32_t i = 0; i < length; ++i) value |= uint32_t(bytes[i]) << (8 * i);
-    const uint32_t shift = 32 - 8 * length;
-    return int32_t(value << shift) >> shift;
-}
 
 struct MemoryOp {
     bool load;
@@ -39,7 +27,7 @@ struct MemoryOp {
         const unsigned kind = load ? op - (indirect ? 124 : 52)
             : immediate ? op - (indirect ? 70 : 30) : op - (indirect ? 120 : 59);
         const unsigned packed = code[1];
-        const unsigned reg = std::min(packed & 15, 12u);
+        const unsigned reg = lowRegister(packed);
         const unsigned base = immediate ? reg : std::min(packed >> 4, 12u);
         const unsigned first = immediate ? std::min((packed >> (indirect ? 4 : 0)) & 7, 4u) : size - 2;
         if (first > size - 2) return false;

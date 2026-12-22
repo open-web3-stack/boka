@@ -1,12 +1,8 @@
 #pragma once
 
-#include "jit_memory.hh"
+#include "jit_operands.hh"
 
 namespace JIT {
-
-inline uint8_t lowRegister(uint8_t packed) {
-    return std::min(packed & 15, 12);
-}
 
 // Shared by the two native emitters. In two-register forms the low nibble
 // is the destination. In three-register forms both packed operands are inputs.

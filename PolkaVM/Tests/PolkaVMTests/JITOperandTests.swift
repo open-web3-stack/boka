@@ -104,6 +104,12 @@ struct JITOperandTests {
         #expect(b[Registers.Index(raw: 2)] == expected)
     }
 
+    @Test func paddedJumpOffset() async throws {
+        // The fifth byte after the loaded value is padding beyond the four-byte offset.
+        let registers = try await compare([[80, 0x12, 42, 8, 0, 0, 0, 0xff], [50, 0]])
+        #expect(registers[Registers.Index(raw: 2)] == 42)
+    }
+
     @Test(arguments: Array(100 ... 110) + Array(131 ... 161) + Array(190 ... 230))
     func packedOperands(opcode: Int) async throws {
         for rhs in [UInt8(0), 3, 0xff] {

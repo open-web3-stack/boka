@@ -1,43 +1,8 @@
 #include "jit_cfg_helper.hh"
-#include "opcodes.hh"
-#include "helper.hh"
-#include <cstring>
+#include "jit_operands.hh"
 #include <stdio.h>
 
 using namespace PVM;
-
-static inline uint32_t clamp_imm_len(uint32_t len) {
-    return (len > 4) ? 4 : len;
-}
-
-static inline uint32_t second_immediate_len(uint32_t instr_size, uint32_t prefix_len, uint32_t first_immediate_len) {
-    if (instr_size <= prefix_len + first_immediate_len) {
-        return 0;
-    }
-    return clamp_imm_len(instr_size - prefix_len - first_immediate_len);
-}
-
-static inline int32_t decode_immediate_signed32(
-    const uint8_t* bytecode,
-    uint32_t offset,
-    uint32_t len,
-    uint32_t code_size)
-{
-    if (len == 0 || offset >= code_size || offset + len > code_size) {
-        return 0;
-    }
-    uint32_t value = 0;
-    for (uint32_t i = 0; i < len; ++i) {
-        value |= uint32_t(bytecode[offset + i]) << (8 * i);
-    }
-    if (len < 4) {
-        uint32_t signBit = 1U << (len * 8 - 1);
-        if (value & signBit) {
-            value |= (~0U) << (len * 8);
-        }
-    }
-    return static_cast<int32_t>(value);
-}
 
 void ControlFlowGraph::build(
     const uint8_t* codeBuffer,
@@ -94,51 +59,25 @@ void ControlFlowGraph::build(
 }
 
 void ControlFlowGraph::processInstruction(uint32_t pc, std::queue<uint32_t>& worklist) {
-    uint8_t opcode = codeBuffer[pc];
-    uint32_t instrSize = getInstrSize(pc);
+    const auto opcode = codeBuffer[pc];
+    const auto size = getInstrSize(pc);
+    if (!size || opcode_is(opcode, Opcode::Trap)) return;
 
-
-    if (instrSize == 0) {
-        // Invalid opcode, stop CFG traversal here
-        fprintf(stderr, "[CFG] PC %u has instrSize=0, stopping traversal\n", pc);
-        return;
-    }
-
-    // Check if this is a jump/branch instruction
-    // Register jumps can only reach the table entries seeded by build(), or halt.
+    // Dynamic targets are seeded from the jump table in build().
     if (opcode_is(opcode, Opcode::JumpInd) || opcode_is(opcode, Opcode::LoadImmJumpInd)) return;
-    if (isJump(opcode)) {
-        uint32_t targetPC = getJumpTarget(pc, instrSize);
-
-        // Add jump target as successor if valid
-        if (targetPC < codeSize && isInstructionBoundary(targetPC)) {
-            jumpTargets.insert(targetPC);
-            if (!reachablePCs.contains(targetPC)) {
-                worklist.push(targetPC);
-            }
+    const bool conditional = JIT::isConditionalBranch(opcode);
+    if (conditional || opcode_is(opcode, Opcode::Jump) || opcode_is(opcode, Opcode::LoadImmJump)) {
+        JIT::StaticJump jump;
+        if (!JIT::StaticJump::decode(codeBuffer + pc, pc, size, jump)) return;
+        if (isInstructionBoundary(jump.target) && jumpTargets.insert(jump.target).second && !isReachable(jump.target)) {
+            worklist.push(jump.target);
         }
-
-        // Jumps may also fall through if conditional
-        // For conditional branches (Branch*), add fallthrough
-        if (!isTerminator(opcode)) {
-            uint32_t nextPC = pc + instrSize;
-            if (nextPC < codeSize && !reachablePCs.contains(nextPC)) {
-                worklist.push(nextPC);
-            }
-        }
-    } else {
-        // Not a jump - add fallthrough successor if not terminator
-        if (!isTerminator(opcode)) {
-            uint32_t nextPC = pc + instrSize;
-
-            // Check if next PC is valid
-            if (nextPC < codeSize) {
-                if (!reachablePCs.contains(nextPC)) {
-                    worklist.push(nextPC);
-                }
-            }
-        }
+        if (!conditional) return;
     }
+
+    // Successful host calls and conditional branches can continue at the next instruction.
+    const auto next = pc + size;
+    if (next < codeSize && !isReachable(next)) worklist.push(next);
 }
 
 uint32_t ControlFlowGraph::getInstrSize(uint32_t pc) const {
@@ -146,19 +85,12 @@ uint32_t ControlFlowGraph::getInstrSize(uint32_t pc) const {
         return 0;
     }
 
-    uint8_t opcode = codeBuffer[pc];
-
     if (skipTable && pc < skipTableSize) {
-        return skipTable[pc] + 1;
+        const auto skip = skipTable[pc];
+        return skip < codeSize - pc ? skip + 1 : 0;
     }
 
-    // Use bitmask to find the next instruction boundary.
-    // This is more reliable than re-decoding compact immediates.
-    if (!bitmask) {
-        // Fall back to get_instruction_size if no bitmask available
-        return get_instruction_size(codeBuffer, pc, codeSize);
-    }
-
+    if (!bitmask) return 0;
     // Scan forward from pc+1 to find the next instruction boundary
     // The current instruction size is the distance to the next boundary
     for (uint32_t nextPC = pc + 1; nextPC < codeSize; nextPC++) {
@@ -171,85 +103,6 @@ uint32_t ControlFlowGraph::getInstrSize(uint32_t pc) const {
     return codeSize - pc;
 }
 
-uint32_t ControlFlowGraph::getJumpTarget(uint32_t pc, uint32_t instrSize) const {
-    uint8_t opcode = codeBuffer[pc];
-
-    // CRITICAL: Check opcode FIRST before checking instrSize
-    // LoadImmJump and LoadImmJumpInd have variable sizes and must be handled
-    // before the generic size-based handlers to avoid misclassification
-
-    // LoadImmJump: [opcode][r_A | l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
-    if (opcode_is(opcode, Opcode::LoadImmJump)) {
-        if (pc + 1 >= codeSize) return pc + instrSize;
-
-        uint8_t byte1 = codeBuffer[pc + 1];
-        uint32_t l_X = (byte1 >> 4) & 0x07;
-        if (l_X > 4) l_X = 4;
-
-        uint32_t l_Y = instrSize - 2 - l_X;
-
-        if (l_Y > 4 || (instrSize < 2 + l_X)) {
-            return pc + instrSize;
-        }
-
-        uint32_t offsetPos = pc + 2 + l_X;
-        if (offsetPos + l_Y > codeSize) {
-            return pc + instrSize;
-        }
-
-        int32_t jumpOffset = decode_immediate_signed32(codeBuffer, offsetPos, l_Y, codeSize);
-        uint32_t targetPC = pc + uint32_t(jumpOffset);
-        return targetPC;
-    }
-
-    // LoadImmJumpInd: [opcode][packed_ra_rb][len][immed_X][immed_Y]
-    if (opcode_is(opcode, Opcode::LoadImmJumpInd)) {
-        // LoadImmJumpInd jumps through a register, not to a fixed PC
-        // For CFG purposes, treat as fallthrough (we can't predict runtime register values)
-        return pc + instrSize;
-    }
-
-    // Jump: opcode followed by a signed variable-width relative offset.
-    if (opcode_is(opcode, Opcode::Jump)) {
-        return pc + uint32_t(decode_immediate_signed32(codeBuffer, pc + 1, clamp_imm_len(instrSize - 1), codeSize));
-    }
-
-    // Register branches use two packed register indices followed by a relative offset.
-    if (opcode >= 170 && opcode <= 175) {
-        const uint32_t length = instrSize > 2 ? clamp_imm_len(instrSize - 2) : 0;
-        return pc + uint32_t(decode_immediate_signed32(codeBuffer, pc + 2, length, codeSize));
-    }
-
-    // Branch immediate instructions:
-    // [opcode][packed_rA_lX][immed_X][immed_Y]
-    if (opcode_is(opcode, Opcode::BranchEqImm) ||
-        opcode_is(opcode, Opcode::BranchNeImm) ||
-        opcode_is(opcode, Opcode::BranchLtUImm) ||
-        opcode_is(opcode, Opcode::BranchLeUImm) ||
-        opcode_is(opcode, Opcode::BranchGeUImm) ||
-        opcode_is(opcode, Opcode::BranchGtUImm) ||
-        opcode_is(opcode, Opcode::BranchLtSImm) ||
-        opcode_is(opcode, Opcode::BranchLeSImm) ||
-        opcode_is(opcode, Opcode::BranchGeSImm) ||
-        opcode_is(opcode, Opcode::BranchGtSImm))
-    {
-        if (instrSize < 2 || pc + instrSize > codeSize) {
-            return pc + instrSize;
-        }
-
-        uint8_t packed = codeBuffer[pc + 1];
-        uint32_t l_X = clamp_imm_len((packed >> 4) & 0x07);
-        if (instrSize < (2 + l_X)) {
-            return pc + instrSize;
-        }
-        uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-        int32_t offset = decode_immediate_signed32(codeBuffer, pc + 2 + l_X, l_Y, codeSize);
-        return pc + uint32_t(offset);
-    }
-
-    return pc + instrSize; // Fallthrough
-}
-
 bool ControlFlowGraph::isInstructionBoundary(uint32_t pc) const {
     if (!bitmask || pc >= codeSize) {
         return false;
@@ -257,46 +110,6 @@ bool ControlFlowGraph::isInstructionBoundary(uint32_t pc) const {
     uint32_t byteIndex = pc / 8;
     uint32_t bitIndex = pc % 8;
     return (bitmask[byteIndex] & (1 << bitIndex)) != 0;
-}
-
-bool ControlFlowGraph::isJump(uint8_t opcode) {
-    return
-        opcode_is(opcode, Opcode::Jump) ||
-        opcode_is(opcode, Opcode::JumpInd) ||
-        opcode_is(opcode, Opcode::LoadImmJump) ||
-        opcode_is(opcode, Opcode::LoadImmJumpInd) ||
-        opcode_is(opcode, Opcode::BranchEq) ||
-        opcode_is(opcode, Opcode::BranchNe) ||
-        opcode_is(opcode, Opcode::BranchLtU) ||
-        opcode_is(opcode, Opcode::BranchLtS) ||
-        opcode_is(opcode, Opcode::BranchGeU) ||
-        opcode_is(opcode, Opcode::BranchGeS) ||
-        opcode_is(opcode, Opcode::BranchEqImm) ||
-        opcode_is(opcode, Opcode::BranchNeImm) ||
-        opcode_is(opcode, Opcode::BranchLtUImm) ||
-        opcode_is(opcode, Opcode::BranchLeUImm) ||
-        opcode_is(opcode, Opcode::BranchGeUImm) ||
-        opcode_is(opcode, Opcode::BranchGtUImm) ||
-        opcode_is(opcode, Opcode::BranchLtSImm) ||
-        opcode_is(opcode, Opcode::BranchLeSImm) ||
-        opcode_is(opcode, Opcode::BranchGeSImm) ||
-        opcode_is(opcode, Opcode::BranchGtSImm);
-}
-
-bool ControlFlowGraph::isTerminator(uint8_t opcode) {
-    // Terminators are instructions that never fall through:
-    // - Trap: Unconditional trap
-    // Opcode 1 is fallthrough. A successful ecalli also resumes at the next instruction.
-    // - Jump: Unconditional jump
-    // - JumpInd: Indirect jump
-    // - LoadImmJump: Load and unconditional jump
-    // - LoadImmJumpInd: Load and indirect jump
-    return
-        opcode_is(opcode, Opcode::Trap) ||
-        opcode_is(opcode, Opcode::Jump) ||
-        opcode_is(opcode, Opcode::JumpInd) ||
-        opcode_is(opcode, Opcode::LoadImmJump) ||
-        opcode_is(opcode, Opcode::LoadImmJumpInd);
 }
 
 bool ControlFlowGraph::isReachable(uint32_t pc) const {

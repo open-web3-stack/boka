@@ -3,6 +3,7 @@
 
 #include "helper.hh"
 #include "jit_gas_costs.hh"
+#include "jit_memory.hh"
 #include "a64_registers.hh"
 #include "jit_emission_errors.hh"
 #include "runtime_context_internal.hh"
@@ -15,7 +16,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <stdio.h>
 #include <vector>
 
@@ -31,194 +31,6 @@ extern "C" bool jit_emitter_emit_basic_block_instructions(
     const uint8_t* _Nonnull bytecode,
     uint32_t start_pc,
     uint32_t end_pc);
-
-// Helper to get instruction size
-static uint32_t getInstructionSize(const uint8_t* bytecode, uint32_t pc, size_t bytecode_size) {
-    return get_instruction_size(bytecode, pc, bytecode_size);
-}
-
-static inline uint32_t clamp_imm_len(uint32_t len);
-static inline uint32_t second_immediate_len(uint32_t instr_size, uint32_t prefix_len, uint32_t first_immediate_len);
-static inline int64_t decode_immediate_signed(
-    const uint8_t* bytecode,
-    uint32_t offset,
-    uint32_t len,
-    uint32_t max_size);
-
-// Helper to extract jump target from instruction
-// Returns the target PC for branch instructions, or fallthrough PC for non-branches
-static uint32_t getJumpTarget(const uint8_t* bytecode, uint32_t pc, uint32_t instrSize, size_t bytecodeSize) {
-    uint8_t opcode = bytecode[pc];
-
-    if (opcode_is(opcode, Opcode::Jump)) {
-        return pc + uint32_t(decode_immediate_signed(bytecode, pc + 1, clamp_imm_len(instrSize - 1), uint32_t(bytecodeSize)));
-    }
-
-    // Register branches: opcode, packed registers, signed relative offset.
-    if (opcode_is(opcode, Opcode::BranchEq) ||
-        opcode_is(opcode, Opcode::BranchNe) ||
-        opcode_is(opcode, Opcode::BranchLtU) ||
-        opcode_is(opcode, Opcode::BranchLtS) ||
-        opcode_is(opcode, Opcode::BranchGeU) ||
-        opcode_is(opcode, Opcode::BranchGeS))
-    {
-        const uint32_t length = instrSize > 2 ? clamp_imm_len(instrSize - 2) : 0;
-        return pc + uint32_t(decode_immediate_signed(bytecode, pc + 2, length, uint32_t(bytecodeSize)));
-    }
-
-    // Branch immediate instructions:
-    // [opcode][packed_rA_lX][immed_X][immed_Y]
-    if (opcode_is(opcode, Opcode::BranchEqImm) ||
-        opcode_is(opcode, Opcode::BranchNeImm) ||
-        opcode_is(opcode, Opcode::BranchLtUImm) ||
-        opcode_is(opcode, Opcode::BranchLeUImm) ||
-        opcode_is(opcode, Opcode::BranchGeUImm) ||
-        opcode_is(opcode, Opcode::BranchGtUImm) ||
-        opcode_is(opcode, Opcode::BranchLtSImm) ||
-        opcode_is(opcode, Opcode::BranchLeSImm) ||
-        opcode_is(opcode, Opcode::BranchGeSImm) ||
-        opcode_is(opcode, Opcode::BranchGtSImm))
-    {
-        if (instrSize < 2 || pc + instrSize > bytecodeSize) {
-            return pc + instrSize;
-        }
-        uint8_t packed = bytecode[pc + 1];
-        uint32_t l_X = clamp_imm_len((packed >> 4) & 0x07);
-        if (instrSize < (2 + l_X)) {
-            return pc + instrSize;
-        }
-        uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-        int32_t offset = static_cast<int32_t>(decode_immediate_signed(bytecode, pc + 2 + l_X, l_Y, static_cast<uint32_t>(bytecodeSize)));
-        return pc + uint32_t(offset);
-    }
-
-    // LoadImmJump: [opcode][r_A | l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
-    // CRITICAL: Use actual instruction size (from skip table) to calculate l_Y
-    // Format: [opcode][r_A|l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
-    // Size = 2 + l_X + l_Y, therefore: l_Y = instrSize - 2 - l_X
-    if (opcode_is(opcode, Opcode::LoadImmJump)) {
-        if (pc + 1 >= bytecodeSize) return pc + instrSize;
-
-        uint8_t byte1 = bytecode[pc + 1];
-        uint32_t l_X = (byte1 >> 4) & 0x07;  // Length of immed_X (bits 4-6)
-        if (l_X > 4) l_X = 4;
-
-        if (instrSize < (2 + l_X)) {
-            // Invalid instruction, return fallthrough
-            return pc + instrSize;
-        }
-        uint32_t l_Y = second_immediate_len(instrSize, 2, l_X);
-
-        // Check bounds before reading offset
-        uint32_t offsetPos = pc + 2 + l_X;
-        if (offsetPos + l_Y > bytecodeSize) {
-            fprintf(stderr, "[JIT ARM64] LoadImmJump offset truncated at PC %u\n", pc);
-            return pc + instrSize;
-        }
-
-        int32_t offset = static_cast<int32_t>(
-            decode_immediate_signed(bytecode, offsetPos, l_Y, static_cast<uint32_t>(bytecodeSize))
-        );
-        return pc + uint32_t(offset);
-    }
-
-    return pc + instrSize; // Fallthrough
-}
-
-static inline uint32_t clamp_imm_len(uint32_t len) {
-    return (len > 4) ? 4 : len;
-}
-
-static inline uint32_t second_immediate_len(uint32_t instr_size, uint32_t prefix_len, uint32_t first_immediate_len) {
-    if (instr_size <= prefix_len + first_immediate_len) {
-        return 0;
-    }
-    return clamp_imm_len(instr_size - prefix_len - first_immediate_len);
-}
-
-static inline uint64_t decode_immediate_raw(
-    const uint8_t* bytecode,
-    uint32_t offset,
-    uint32_t len,
-    uint32_t max_size)
-{
-    if (len == 0 || offset >= max_size || offset + len > max_size) {
-        return 0;
-    }
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < len; ++i) {
-        value |= uint64_t(bytecode[offset + i]) << (8 * i);
-    }
-    return value;
-}
-
-static inline int64_t decode_immediate_signed(
-    const uint8_t* bytecode,
-    uint32_t offset,
-    uint32_t len,
-    uint32_t max_size)
-{
-    if (len == 0) {
-        return 0;
-    }
-    uint64_t value = decode_immediate_raw(bytecode, offset, len, max_size);
-    if (len < 8) {
-        const uint64_t sign_bit = uint64_t(1) << (len * 8 - 1);
-        if (value & sign_bit) {
-            value |= (~uint64_t(0)) << (len * 8);
-        }
-    }
-    return static_cast<int64_t>(value);
-}
-
-static inline bool is_variable_length_opcode(uint8_t opcode) {
-    switch (static_cast<Opcode>(opcode)) {
-        case Opcode::Jump:
-        case Opcode::Ecalli:
-        case Opcode::StoreImmU8:
-        case Opcode::StoreImmU16:
-        case Opcode::StoreImmU32:
-        case Opcode::StoreImmU64:
-        case Opcode::LoadImm:
-        case Opcode::LoadImmJump:
-        case Opcode::LoadImmJumpInd:
-        case Opcode::BranchEqImm:
-        case Opcode::BranchNeImm:
-        case Opcode::BranchLtUImm:
-        case Opcode::BranchLeUImm:
-        case Opcode::BranchGeUImm:
-        case Opcode::BranchGtUImm:
-        case Opcode::BranchLtSImm:
-        case Opcode::BranchLeSImm:
-        case Opcode::BranchGeSImm:
-        case Opcode::BranchGtSImm:
-        case Opcode::StoreImmIndU8:
-        case Opcode::StoreImmIndU16:
-        case Opcode::StoreImmIndU32:
-        case Opcode::StoreImmIndU64:
-        case Opcode::AddImm32:
-        case Opcode::AndImm:
-        case Opcode::XorImm:
-        case Opcode::OrImm:
-        case Opcode::MulImm32:
-        case Opcode::SetLtUImm:
-        case Opcode::SetLtSImm:
-        case Opcode::ShloLImm32:
-        case Opcode::ShloRImm32:
-        case Opcode::SharRImm32:
-        case Opcode::NegAddImm32:
-        case Opcode::SetGtUImm:
-        case Opcode::SetGtSImm:
-        case Opcode::ShloLImmAlt32:
-        case Opcode::ShloRImmAlt32:
-        case Opcode::SharRImmAlt32:
-        case Opcode::CmovIzImm:
-        case Opcode::CmovNzImm:
-            return true;
-        default:
-            return false;
-    }
-}
 
 // Main compilation function with labels for ARM64
 extern "C" int32_t compilePolkaVMCode_a64_labeled(
@@ -251,67 +63,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         return 2; // Invalid output parameter
     }
 
-    // Helper lambda to check if a PC is at an instruction boundary using bitmask
-    // Per spec pvm.tex, instruction boundaries have bitmask bit 0 set
-    auto isInstructionBoundary = [&](uint32_t pc) -> bool {
-        if (!bitmask || pc >= codeSize) {
-            return false;
-        }
-        uint32_t byteIndex = pc / 8;
-        uint32_t bitIndex = pc % 8;
-        if (byteIndex >= bitmaskSize) {
-            return false;
-        }
-        return (bitmask[byteIndex] & (1 << bitIndex)) != 0;
-    };
-
-    // Create lambda to get instruction size using skip table.
-    // Variable-length opcodes must use skip/bitmask rather than local re-decoding.
-    auto getInstrSize = [&](uint32_t pc) -> uint32_t {
-        if (pc >= codeSize) {
-            return 0;
-        }
-        uint8_t opcode = codeBuffer[pc];
-        const bool variableOpcode = is_variable_length_opcode(opcode);
-
-        if (skipTable != nullptr && pc < skipTableSize) {
-            uint32_t skip = skipTable[pc];
-            if (pc + skip + 1 > codeSize) {
-                uint32_t maxSkip = codeSize - pc - 1;
-                fprintf(stderr, "[JIT ARM64] Invalid skip value %u at PC %u (max: %u)\n", skip, pc, maxSkip);
-                return 0;
-            }
-            return skip + 1;
-        }
-
-        if (variableOpcode && bitmask != nullptr) {
-            for (uint32_t nextPC = pc + 1; nextPC < codeSize; ++nextPC) {
-                if (bitmask[nextPC / 8] & (1 << (nextPC % 8))) {
-                    return nextPC - pc;
-                }
-            }
-            return codeSize - pc;
-        }
-
-        uint32_t fixedSize = getInstructionSize(codeBuffer, pc, codeSize);
-        if (fixedSize > 0 && fixedSize <= 16) {
-            return fixedSize;
-        }
-
-        // Fallback: if caller supplied skip table but opcode wasn't classified above,
-        // use it as a last resort for robustness.
-        if (skipTable != nullptr && pc < skipTableSize) {
-            uint32_t skip = skipTable[pc];
-            if (pc + skip + 1 > codeSize) {
-                uint32_t maxSkip = codeSize - pc - 1;
-                fprintf(stderr, "[JIT ARM64] Invalid skip value %u at PC %u (max: %u), using fallback\n", skip, pc, maxSkip);
-                return fixedSize;
-            }
-            return skip + 1;
-        }
-
-        return fixedSize;
-    };
+    if (!bitmask || bitmaskSize < (codeSize + 7) / 8) return 1;
 
     // Use the runtime from the context (owned by Swift)
     EmissionErrors errors;
@@ -403,7 +155,6 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
     if (!gasCosts.at(initialPC)) {
         deductGas(gasCosts.containing(initialPC));
     }
-    labelManager.markJumpTarget(initialPC);
     a.b(labelManager.getOrCreateLabel(&a, initialPC, "aarch64"));
 
     // === MAIN COMPILATION PASS: ONLY COMPILE REACHABLE CODE ===
@@ -424,17 +175,12 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             localReturn = a.new_label();
             exitStart = a.offset();
         }
-        uint8_t opcode = codeBuffer[pc];
-        uint32_t instrSize = getInstrSize(pc);
+        const auto opcode = codeBuffer[pc];
+        const auto instrSize = cfg.getInstrSize(pc);
+        if (!instrSize) return 3;
 
-        if (instrSize == 0) {
-            // Unknown opcode - skip even in reachable code
-            fprintf(stderr, "[JIT ARM64] Unknown opcode at reachable PC %u, skipping\n", pc);
-            continue;
-        }
-
-        // Bind label for this PC if it's a jump target or marked
-        if (labelManager.isMarkedTarget(pc) || labelManager.isJumpTarget(pc) || cfg.isJumpTarget(pc)) {
+        // Bind the entry and all jump targets before charging block gas.
+        if (pc == initialPC || cfg.isJumpTarget(pc)) {
             labelManager.bindLabel(&a, pc, "aarch64");
         }
 
@@ -444,31 +190,31 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         if (const auto cost = gasCosts.sequential(pc)) deductGas(cost);
         if (opcode == 2) continue; // unlikely is a metered no-op
 
-        const bool conditional = (opcode >= 81 && opcode <= 90) || (opcode >= 170 && opcode <= 175);
         if (opcode == 1) {
             if (!gasCosts.at(pc + instrSize)) a.b(panicLabel);
             continue;
         }
 
-        if (conditional || opcode_is(opcode, Opcode::Jump)) {
-            const uint32_t target = getJumpTarget(codeBuffer, pc, instrSize, codeSize);
-            if (!gasCosts.at(target) || (conditional && !gasCosts.at(pc + instrSize))) {
-                a.b(panicLabel);
+        const bool conditional = isConditionalBranch(opcode);
+        if (conditional || opcode_is(opcode, Opcode::Jump) || opcode_is(opcode, Opcode::LoadImmJump)) {
+            StaticJump jump;
+            if (!StaticJump::decode(codeBuffer + pc, pc, instrSize, jump)) return 3;
+            const bool valid = gasCosts.at(jump.target) && (!conditional || gasCosts.at(pc + instrSize));
+            const auto destination = valid ? labelManager.getOrCreateLabel(&a, jump.target, "aarch64") : panicLabel;
+            if (opcode_is(opcode, Opcode::LoadImmJump)) {
+                // The register write also takes effect when the target is invalid.
+                const int64_t value = signedImmediate(codeBuffer + pc + 2, jump.immediateSize);
+                jit_emit_load_imm_jump_labeled(&a, "aarch64", lowRegister(jump.packed), value, destination);
                 continue;
             }
-            const auto destination = labelManager.getOrCreateLabel(&a, target, "aarch64");
-            if (!conditional) {
+            if (!conditional || !valid) {
                 a.b(destination);
                 continue;
             }
-            if (instrSize < 2) return 3;
-            const auto packed = codeBuffer[pc + 1];
-            const unsigned reg = lowRegister(packed);
-            const unsigned len = std::min((packed >> 4) & 7, 4);
-            if (opcode < 170 && len + 2 > instrSize) return 3;
+            const auto reg = lowRegister(jump.packed);
             a.ldr(x0, ptr(x19, reg * 8));
-            if (opcode < 170) a.mov(x1, int64_t(signedImmediate(codeBuffer + pc + 2, len)));
-            else a.ldr(x1, ptr(x19, std::min(packed >> 4, 12) * 8));
+            if (opcode < 170) a.mov(x1, int64_t(signedImmediate(codeBuffer + pc + 2, jump.immediateSize)));
+            else a.ldr(x1, ptr(x19, std::min(jump.packed >> 4, 12) * 8));
             a.cmp(x0, x1);
             using C = a64::CondCode;
             static constexpr C immediate[] = {C::kEQ, C::kNE, C::kLO, C::kLS, C::kHS, C::kHI, C::kLT, C::kLE, C::kGE, C::kGT};
@@ -482,102 +228,25 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             continue;
         }
 
-        if (opcode_is(opcode, Opcode::LoadImmJump)) {
-            // Per spec pvm.tex section 5.10: [opcode][r_A | l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
-            uint8_t byte1 = codeBuffer[pc + 1];
-            const auto destReg = lowRegister(byte1);
-            uint32_t l_X = (byte1 >> 4) & 0x07;  // Length of immed_X (bits 4-6)
-
-            // Safety: limit l_X to reasonable range
-            if (l_X > 4) l_X = 4;
-
-            // CRITICAL: Calculate l_Y from actual instruction size (from skip table)
-            // Format: [opcode][r_A|l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
-            // Size = 2 + l_X + l_Y, therefore: l_Y = instrSize - 2 - l_X
-            uint32_t l_Y = instrSize - 2 - l_X;
-
-            // Validate l_Y is in valid range (0-4 per spec)
-            if (l_Y > 4 || (instrSize < 2 + l_X)) {
-                fprintf(stderr, "[JIT ARM64] Invalid LoadImmJump at PC %u: l_X=%u, l_Y=%u, instrSize=%u (skiptable=%u)\n",
-                        pc, l_X, l_Y, instrSize, skipTable ? skipTable[pc] : 0);
-                return 3; // Compilation error
-            }
-
-            // Decode immed_X (l_X bytes, little-endian)
-            uint64_t immediate = 0;
-            for (uint32_t i = 0; i < l_X; i++) {
-                if (pc + 2 + i >= codeSize) return 3;  // Bounds check
-                immediate |= (uint64_t)codeBuffer[pc + 2 + i] << (8 * i);
-            }
-            // Sign-extend if needed
-            if (l_X > 0 && l_X < 8) {
-                uint64_t signBit = 1ULL << (l_X * 8 - 1);
-                if (immediate & signBit) {
-                    immediate |= (~0ULL) << (l_X * 8);
-                }
-            }
-
-            // Decode immed_Y (jump offset, l_Y bytes)
-            uint64_t jumpOffset = 0;
-            for (uint32_t i = 0; i < l_Y; i++) {
-                if (pc + 2 + l_X + i >= codeSize) return 3;  // Bounds check
-                jumpOffset |= (uint64_t)codeBuffer[pc + 2 + l_X + i] << (8 * i);
-            }
-            // Sign-extend offset
-            if (l_Y > 0 && l_Y < 8) {
-                uint64_t signBit = 1ULL << (l_Y * 8 - 1);
-                if (jumpOffset & signBit) {
-                    jumpOffset |= (~0ULL) << (l_Y * 8);
-                }
-            }
-
-            uint32_t targetPC = pc + uint32_t(int32_t(jumpOffset));  // Offset is relative
-
-            if (!gasCosts.at(targetPC) || !cfg.isJumpTarget(targetPC)) {
-                jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, immediate, panicLabel);
-                continue;
-            }
-
-            Label targetLabel = labelManager.getOrCreateLabel(&a, targetPC, "aarch64");
-            jit_emit_load_imm_jump_labeled(&a, "aarch64", destReg, immediate, targetLabel);
-
-            continue;
-        }
-
-        if (opcode == 50 || opcode == 180) {
-            const bool load = opcode == 180;
-            const unsigned prefix = load ? 3 : 2;
-            if (instrSize < prefix) return 3;
-            const unsigned packed = codeBuffer[pc + 1];
-            const unsigned src = std::min(load ? packed >> 4 : packed & 15, 12u);
-            const unsigned len = load ? std::min(codeBuffer[pc + 2] & 7, 4) : 0;
-            if (prefix + len > instrSize) return 3;
-            const auto* args = codeBuffer + pc + prefix;
-            const auto offset = signedImmediate(args + len, instrSize - prefix - len);
+        if (opcode_is(opcode, Opcode::JumpInd) || opcode_is(opcode, Opcode::LoadImmJumpInd)) {
+            DynamicJump jump;
+            if (!DynamicJump::decode(codeBuffer + pc, instrSize, jump)) return 3;
             // Read the target before writing the destination, which can alias it.
-            a.ldr(w0, ptr(x19, src * 8));
-            if (offset) {
-                a.mov(w1, uint32_t(offset));
+            a.ldr(w0, ptr(x19, jump.source * 8));
+            if (jump.offset) {
+                a.mov(w1, uint32_t(jump.offset));
                 a.add(w0, w0, w1);
             }
-            if (load) {
-                a.mov(x1, int64_t(signedImmediate(args, len)));
-                a.str(x1, ptr(x19, lowRegister(packed) * 8));
+            if (jump.load) {
+                a.mov(x1, jump.value);
+                a.str(x1, ptr(x19, jump.destination * 8));
             }
             a.b(dynamicJump);
             continue;
         }
 
-        // === Ecalli (Host Call) ===
-        // Ecalli format: [opcode][immed_X]
-        if (opcode == 10) {  // Ecalli opcode is 10
-            if (instrSize < 1 || pc + instrSize > codeSize) {
-                return 3;
-            }
-            uint32_t l_X = clamp_imm_len(instrSize - 1);
-            uint32_t call_index = static_cast<uint32_t>(
-                decode_immediate_signed(codeBuffer, pc + 1, l_X, static_cast<uint32_t>(codeSize))
-            );
+        if (opcode_is(opcode, Opcode::Ecalli)) {
+            const auto call_index = uint32_t(signedImmediate(codeBuffer + pc + 1, instrSize - 1));
 
             // Emit host call using the pvm_host_call_trampoline
             // ARM64 calling convention:
@@ -681,94 +350,12 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             continue;
         }
 
-        // LoadImm: Load 32-bit immediate into register
-        if (opcode_is(opcode, Opcode::LoadImm)) {
-            // Per spec pvm.tex lines 327-334:
-            // Format: [opcode][reg_index][immed_X (l_X bytes)]
-            // where:
-            //   ℓ = instruction length in bytes (from skip table)
-            //   l_X = min(4, ℓ - 1)
-            //   immed_X is sign-extended from l_X bytes to 64 bits
-            //
-            // Examples:
-            //   ℓ=3 → l_X=2 → [opcode][reg][imm16] (3 bytes total)
-            //   ℓ=4 → l_X=3 → [opcode][reg][imm24] (4 bytes total)
-            //   ℓ=5+ → l_X=4 → [opcode][reg][imm32] (5+ bytes total)
-            //
-            // CRITICAL: ℓ comes from skip table, NOT from remaining bytecode length!
-
-            // Get instruction length from skip table
-            uint32_t instrLen = getInstrSize(pc);
-
-            // Validate minimum length (opcode + register byte)
-            if (instrLen < 2) {
-                fprintf(stderr, "[JIT] LoadImm instruction too short at PC %u (length=%u)\n", pc, instrLen);
-                return 3; // Compilation error
-            }
-
-            // Validate we have the full instruction in bytecode
-            if (pc + instrLen > codeSize) {
-                fprintf(stderr, "[JIT] LoadImm instruction truncated at PC %u (need %u bytes, have %zu)\n",
-                        pc, instrLen, codeSize);
-                return 3; // Compilation error
-            }
-
-            const auto destReg = lowRegister(codeBuffer[pc + 1]);
-
-            // Calculate l_X from instruction length per spec
-            uint32_t l_X = (instrLen > 2) ? clamp_imm_len(instrLen - 2) : 0;
-
-            // Validate we have enough bytes for the immediate
-            if (pc + 2 + l_X > codeSize) {
-                fprintf(stderr, "[JIT] LoadImm immediate truncated at PC %u (l_X=%u)\n", pc, l_X);
-                return 3; // Compilation error
-            }
-
-            // Load immediate value with l_X bytes
-            uint32_t immediate = 0;
-            memcpy(&immediate, &codeBuffer[pc + 2], l_X);
-
-            // Sign-extend based on l_X
-            if (l_X == 1) {
-                immediate = int32_t(int8_t(immediate));
-            } else if (l_X == 2) {
-                immediate = int32_t(int16_t(immediate));
-            } else if (l_X == 3) {
-                // Sign-extend 24-bit to 32-bit
-                if (immediate & 0x800000) {
-                    immediate |= 0xFF000000;
-                }
-            }
-            // l_X == 4: no sign-extension needed (already 32-bit)
-
-            // LoadImm loads signed values and sign-extends to 64-bit
-            a.mov(a64::w8, immediate);
-            a.sxtw(a64::x8, a64::w8);  // Sign-extend w8 to x8
-            a.str(a64::x8, a64::ptr(a64::x19, destReg * 8));  // Store to VM register array
-
-            pc += instrLen;
-            continue;
-        }
-
-        // LoadImmU64: Load 64-bit immediate into register
-        if (opcode_is(opcode, Opcode::LoadImmU64)) {
-            // LoadImmU64: [opcode][reg_index][value_64bit] = 10 bytes
-            const auto destReg = lowRegister(codeBuffer[pc + 1]);
-            uint64_t immediate;
-            memcpy(&immediate, &codeBuffer[pc + 2], 8);
-
-            // Load 64-bit immediate using movz/movk sequence
-            uint32_t imm0 = (immediate >> 0) & 0xFFFF;
-            uint32_t imm1 = (immediate >> 16) & 0xFFFF;
-            uint32_t imm2 = (immediate >> 32) & 0xFFFF;
-            uint32_t imm3 = (immediate >> 48) & 0xFFFF;
-
-            a.movz(a64::x8, imm0, 0);
-            a.movk(a64::x8, imm1, 16);
-            a.movk(a64::x8, imm2, 32);
-            a.movk(a64::x8, imm3, 48);
-            a.str(a64::x8, a64::ptr(a64::x19, destReg * 8));
-
+        if (opcode_is(opcode, Opcode::LoadImm) || opcode_is(opcode, Opcode::LoadImmU64)) {
+            uint64_t value;
+            if (!loadImmediate(codeBuffer + pc, instrSize, value)) return 3;
+            const auto dest = lowRegister(codeBuffer[pc + 1]);
+            a.mov(x0, value);
+            a.str(x0, ptr(x19, dest * 8));
             continue;
         }
 
