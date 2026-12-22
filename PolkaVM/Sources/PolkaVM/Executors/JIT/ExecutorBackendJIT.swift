@@ -257,10 +257,11 @@ final class ExecutorBackendJIT {
             do {
                 standardProgram = try StandardProgram.cached(blob: blob, argumentData: argumentData)
             } catch {
-                logger.error("Failed to create StandardProgram: \(error)")
+                // Ψ_M charges no gas if standard program initialization fails.
+                logger.trace("Failed to create StandardProgram: \(error)")
                 return VMExecutionResult(
-                    exitReason: .panic(.invalidInstructionIndex),
-                    gasUsed: gas,
+                    exitReason: .panic(.trap),
+                    gasUsed: Gas(0),
                     outputData: nil,
                     finalRegisters: Registers(),
                     finalPC: 0,

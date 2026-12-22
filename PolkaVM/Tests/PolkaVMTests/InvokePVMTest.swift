@@ -25,6 +25,20 @@ let sumToNWithHostCall = Data([
 ])
 
 struct InvokePVMTests {
+    @Test(arguments: [Data(), Data(repeating: 0, count: 15)])
+    func invalidProgramConsumesNoGas(blob: Data) async {
+        // A missing standard header and an empty program both fail before execution.
+        for mode in [ExecutionMode(), .jit] {
+            let (exit, used, output) = await invokePVM(
+                config: DefaultPvmConfig(), executionMode: mode, blob: blob, pc: 0,
+                gas: Gas(1000), argumentData: nil, ctx: nil,
+            )
+            #expect(exit == .panic(.trap))
+            #expect(used == Gas(0))
+            #expect(output == nil)
+        }
+    }
+
     @Test func overdrawnHostCallUsesEntireBudget() async {
         struct Context: InvocationContext {
             var context: Void = ()
