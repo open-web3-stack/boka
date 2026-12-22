@@ -463,7 +463,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             }
             if (instrSize < 2) return 3;
             const auto packed = codeBuffer[pc + 1];
-            const unsigned reg = std::min(packed & 15, 12);
+            const unsigned reg = lowRegister(packed);
             const unsigned len = std::min((packed >> 4) & 7, 4);
             if (opcode < 170 && len + 2 > instrSize) return 3;
             a.ldr(x0, ptr(x19, reg * 8));
@@ -485,7 +485,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         if (opcode_is(opcode, Opcode::LoadImmJump)) {
             // Per spec pvm.tex section 5.10: [opcode][r_A | l_X][immed_X (l_X bytes)][immed_Y (l_Y bytes)]
             uint8_t byte1 = codeBuffer[pc + 1];
-            uint8_t destReg = byte1 & 0x0F;  // r_A (lower 4 bits)
+            const auto destReg = lowRegister(byte1);
             uint32_t l_X = (byte1 >> 4) & 0x07;  // Length of immed_X (bits 4-6)
 
             // Safety: limit l_X to reasonable range
@@ -562,7 +562,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
             }
             if (load) {
                 a.mov(w1, uint32_t(signedImmediate(args, len)));
-                a.str(x1, ptr(x19, std::min(packed & 15, 12u) * 8));
+                a.str(x1, ptr(x19, lowRegister(packed) * 8));
             }
             a.b(dynamicJump);
             continue;
@@ -713,7 +713,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
                 return 3; // Compilation error
             }
 
-            uint8_t destReg = codeBuffer[pc + 1];
+            const auto destReg = lowRegister(codeBuffer[pc + 1]);
 
             // Calculate l_X from instruction length per spec
             uint32_t l_X = (instrLen > 2) ? clamp_imm_len(instrLen - 2) : 0;
@@ -753,7 +753,7 @@ extern "C" int32_t compilePolkaVMCode_a64_labeled(
         // LoadImmU64: Load 64-bit immediate into register
         if (opcode_is(opcode, Opcode::LoadImmU64)) {
             // LoadImmU64: [opcode][reg_index][value_64bit] = 10 bytes
-            uint8_t destReg = codeBuffer[pc + 1];
+            const auto destReg = lowRegister(codeBuffer[pc + 1]);
             uint64_t immediate;
             memcpy(&immediate, &codeBuffer[pc + 2], 8);
 

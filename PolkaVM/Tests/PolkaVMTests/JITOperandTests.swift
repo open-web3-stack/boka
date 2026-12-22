@@ -54,7 +54,8 @@ struct JITOperandTests {
         #expect(result.exitReason == .panic(.invalidDynamicJump))
     }
 
-    private func compare(_ instructions: [[UInt8]]) async throws {
+    @discardableResult
+    private func compare(_ instructions: [[UInt8]]) async throws -> Registers {
         let bytes = instructions.flatMap { $0 }
         var mask = Data(count: (bytes.count + 7) / 8)
         var pc = 0
@@ -72,10 +73,22 @@ struct JITOperandTests {
         #expect(result.exitReason == exit)
         #expect(result.gasUsed == gas - Gas(state.getGas()))
         let registers = state.getRegisters()
-        for index in UInt8(0) ..< 13 {
-            let reg = Registers.Index(raw: index)
-            #expect(result.finalRegisters[reg] == registers[reg])
-        }
+        #expect(result.finalRegisters == registers)
+        return registers
+    }
+
+    private static let destinations: [(instruction: [UInt8], register: UInt8)] = [
+        ([51, 0x92, 42], 2),
+        ([51, 0x0d, 42], 12),
+        ([20, 0x93, 42, 0, 0, 0, 0, 0, 0, 0], 3),
+        ([20, 0x0e, 42, 0, 0, 0, 0, 0, 0, 0], 12),
+        ([80, 0x1f, 42, 4], 12),
+    ]
+
+    @Test(arguments: destinations)
+    func immediateDestination(_ test: (instruction: [UInt8], register: UInt8)) async throws {
+        let registers = try await compare([test.instruction, [50, 0]])
+        #expect(registers[Registers.Index(raw: test.register)] == 42)
     }
 
     @Test(arguments: Array(100 ... 110) + Array(131 ... 161) + Array(190 ... 230))

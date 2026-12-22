@@ -4,6 +4,10 @@
 
 namespace JIT {
 
+inline uint8_t lowRegister(uint8_t packed) {
+    return std::min(packed & 15, 12);
+}
+
 // Shared by the two native emitters. In two-register forms the low nibble
 // is the destination. In three-register forms both packed operands are inputs.
 struct RegisterOp {
@@ -30,7 +34,7 @@ struct RegisterOp {
         const bool triple = op >= 190 && op <= 230;
         if (!unary && !immediate && !triple) return false;
         if (size < (triple ? 3u : 2u)) return false;
-        const unsigned low = std::min<unsigned>(code[1] & 15, 12);
+        const unsigned low = lowRegister(code[1]);
         const unsigned high = std::min<unsigned>(code[1] >> 4, 12);
         out = {PVM::opcode_from_u8(op), triple ? std::min<unsigned>(code[2], 12) : low,
                triple ? low : high, high, immediate ? signedImmediate(code + 2, size - 2) : 0, immediate, unary};
