@@ -167,19 +167,9 @@ final class JITExecutionContext {
     }
 }
 
-/// ## Internal State Safety
-///
-/// ✅ Thread-safe via per-instance isolation
-/// Each ExecutorBackendJIT instance owns a JITCompiler with its own RuntimeContext
-/// Multiple instances can execute concurrently with no shared state and no locks
-/// C++ code is completely thread-agnostic - it receives context as parameter
 final class ExecutorBackendJIT {
     private let logger = Logger(label: "ExecutorBackendJIT")
 
-    // Each instance has its own JITCompiler with its own RuntimeContext
-    // This makes C++ completely thread-agnostic - no global locks needed
-    // Multiple ExecutorBackendJIT instances can execute concurrently without any serialization
-    private let jitCompiler = JITCompiler()
     private let jitExecutor = JITExecutor()
 
     func execute(
@@ -210,8 +200,6 @@ final class ExecutorBackendJIT {
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                // No lock needed! Each ExecutorBackendJIT instance has its own RuntimeContext
-                // Multiple executions can run concurrently with complete isolation
                 var result: VMExecutionResult?
                 var error: Error?
 
@@ -263,14 +251,11 @@ final class ExecutorBackendJIT {
         var currentGas = gas // Mutable copy for JIT execution
 
         do {
-            let targetArchitecture = JITPlatform.getCurrentTargetArchitecture()
-            logger.debug("Target architecture for JIT: \(targetArchitecture)")
-
             // CRITICAL FIX: Parse as StandardProgram to get proper memory layout
             // This is required to match interpreter behavior and avoid extra state writes
             let standardProgram: StandardProgram
             do {
-                standardProgram = try StandardProgram(blob: blob, argumentData: argumentData)
+                standardProgram = try StandardProgram.cached(blob: blob, argumentData: argumentData)
             } catch {
                 logger.error("Failed to create StandardProgram: \(error)")
                 return VMExecutionResult(
@@ -299,18 +284,10 @@ final class ExecutorBackendJIT {
 
             let programCode = standardProgram.code
             let initialMemory = memoryLayout.memory
-            // Dynamic jump targets are embedded in the native function. Its lifetime
-            // is one invocation, including all synchronous calls back into Swift.
-            let compiledFuncPtr = try jitCompiler.compile(
-                program: programCode,
-                initialPC: pc,
-                config: config,
-                targetArchitecture: targetArchitecture,
-                jitMemorySize: totalMemorySize,
-                skipTable: programCode.skipValues,
-                blockGasCosts: JITGasCosts(program: programCode),
+            let compiled = try JITCodeCache.shared.compiled(
+                program: programCode, initialPC: pc, config: config, memorySize: totalMemorySize,
             )
-            defer { jitCompiler.getRuntimeContext().releaseFunction(functionPtr: compiledFuncPtr) }
+            defer { withExtendedLifetime(compiled) {} }
 
             let context = JITExecutionContext(trampolineFn: dispatchHostCall_C_Trampoline)
             // The C trampoline holds an unretained reference to the context.
@@ -422,7 +399,7 @@ final class ExecutorBackendJIT {
 
             context.prepareMemory(layout: memoryLayout, pageSize: UInt32(config.pvmMemoryPageSize))
             let (exitReason, memoryInfo) = try jitExecutor.execute(
-                functionPtr: compiledFuncPtr,
+                functionPtr: compiled.function,
                 registers: &registers,
                 jitMemorySize: totalMemorySize,
                 gas: &currentGas,

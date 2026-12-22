@@ -125,6 +125,8 @@ extern "C" void* _Nonnull createRuntimeContext() noexcept;
 // Destroy a RuntimeContext (called from Swift)
 extern "C" void destroyRuntimeContext(void* _Nonnull context) noexcept;
 
+extern "C" size_t jitReservedSize(void* _Nonnull context) noexcept;
+
 // Get dispatcher jump table for a compiled function
 // Returns pointer to array of code addresses, or null if not found
 // outSize is set to the number of entries in the table

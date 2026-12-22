@@ -105,16 +105,69 @@ final class JITCompiler {
 
         logger.debug("JIT compilation successful. Function pointer: \(funcPtr)")
 
-        // TODO: Implement code caching mechanism to avoid recompiling the same code
-        // TODO: Add memory management for JIT code (evict old code when memory pressure is high)
-
         return funcPtr
     }
 
-    /// Get the runtime context wrapper for this compiler
-    /// The executor releases compiled functions through their owning runtime.
-    func getRuntimeContext() -> JITRuntimeContext {
-        runtimeContext
+    /// Each compiled function owns its executable allocation through its runtime.
+    /// An active invocation retains this object even if the cache evicts it.
+    final class CompiledProgram {
+        private let runtime: JITRuntimeContext
+        let function: UnsafeMutableRawPointer
+        let cost: Int
+
+        fileprivate init(program: ProgramCode, initialPC: UInt32, config: PvmConfig, memorySize: UInt32) throws {
+            let compiler = JITCompiler()
+            function = try compiler.compile(
+                program: program, initialPC: initialPC, config: config,
+                targetArchitecture: JITPlatform.getCurrentTargetArchitecture(), jitMemorySize: memorySize,
+                skipTable: program.skipValues, blockGasCosts: JITGasCosts(program: program),
+            )
+            runtime = compiler.runtimeContext
+            cost = program.blob.count + jitReservedSize(runtime.contextPointer)
+        }
+    }
+}
+
+/// Only immutable native code is shared. Registers, memory and callbacks belong to each invocation.
+final class JITCodeCache: @unchecked Sendable {
+    static let shared = JITCodeCache(byteLimit: 16 * 1024 * 1024)
+
+    private struct Key: Hashable {
+        // The complete program blob includes the instruction mask and jump table.
+        let blob: Data
+        let initialPC: UInt32
+        let alignment: Int
+        let memorySize: UInt32
+    }
+
+    private let lock = ReadWriteLock()
+    private let byteLimit: Int
+    private var entries: [Key: JITCompiler.CompiledProgram] = [:]
+    private var order: [Key] = []
+    private var bytes = 0
+
+    init(byteLimit: Int) {
+        self.byteLimit = byteLimit
+    }
+
+    func compiled(program: ProgramCode, initialPC: UInt32, config: PvmConfig, memorySize: UInt32) throws -> JITCompiler.CompiledProgram {
+        let key = Key(blob: program.blob, initialPC: initialPC, alignment: config.pvmDynamicAddressAlignmentFactor, memorySize: memorySize)
+        if let hit = lock.withReadLock({ entries[key] }) { return hit }
+
+        // Compile outside the lock so unrelated services can proceed concurrently.
+        let compiled = try JITCompiler.CompiledProgram(program: program, initialPC: initialPC, config: config, memorySize: memorySize)
+        guard compiled.cost <= byteLimit else { return compiled }
+        return lock.withWriteLock {
+            if let hit = entries[key] { return hit }
+            while bytes + compiled.cost > byteLimit {
+                let oldest = order.removeFirst()
+                if let evicted = entries.removeValue(forKey: oldest) { bytes -= evicted.cost }
+            }
+            entries[key] = compiled
+            order.append(key)
+            bytes += compiled.cost
+            return compiled
+        }
     }
 }
 
