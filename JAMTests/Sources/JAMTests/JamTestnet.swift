@@ -68,9 +68,9 @@ public enum JamTestnet {
     public static func runSTF(
         _ testcase: JamTestnetTestcase,
         config: ProtocolConfigRef = TestVariants.tiny.config,
-        executionMode _: ExecutionMode = [],
+        executionMode: ExecutionMode = [],
     ) async throws -> Result<StateRef, Error> {
-        let runtime = Runtime(config: config, ancestry: nil)
+        let runtime = Runtime(config: config, executionMode: executionMode)
         let blockRef = testcase.block.asRef()
         let stateRef = try await testcase.preState.toState(config: config).asRef()
 

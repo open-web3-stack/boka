@@ -53,7 +53,7 @@ extern "C" bool jit_emit_load_imm_jump_labeled(
     void* _Nonnull assembler,
     const char* _Nonnull target_arch,
     uint8_t dest_reg,
-    uint32_t immediate,
+    uint64_t immediate,
     asmjit::Label target_label
 ) noexcept;
 

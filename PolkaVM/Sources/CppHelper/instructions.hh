@@ -174,7 +174,7 @@ struct StoreImmIndU64 {
 struct LoadImmJump {
     static const uint8_t opcode;
     RegisterIndex reg;
-    uint32_t value;
+    uint64_t value;
     uint32_t offset;
 };
 
@@ -664,7 +664,7 @@ struct LoadImmJumpInd {
     static const uint8_t opcode;
     RegisterIndex ra;
     RegisterIndex rb;
-    uint32_t value;
+    uint64_t value;
     uint32_t offset;
 };
 

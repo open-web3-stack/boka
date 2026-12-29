@@ -21,7 +21,7 @@ public:
      * @param codeSize Size of bytecode in bytes
      * @param skipTable Skip table for variable-length instructions (can be null)
      * @param skipTableSize Size of skip table
-     * @param bitmask Bitmask indicating instruction boundaries (can be null)
+     * @param bitmask Bitmask indicating instruction boundaries
      * @param entryPC Starting point for CFG analysis (usually 0)
      */
     void build(
@@ -30,7 +30,9 @@ public:
         const uint32_t* skipTable,
         uint32_t skipTableSize,
         const uint8_t* bitmask,
-        uint32_t entryPC
+        uint32_t entryPC,
+        const uint32_t* targets,
+        size_t targetCount
     );
 
     /**
@@ -61,6 +63,9 @@ public:
      */
     void clear();
 
+    // Shared with the emitters so they use the same instruction boundaries.
+    uint32_t getInstrSize(uint32_t pc) const;
+
 private:
     std::unordered_set<uint32_t> reachablePCs;
     std::unordered_set<uint32_t> jumpTargets;
@@ -81,43 +86,10 @@ private:
     void processInstruction(uint32_t pc, std::queue<uint32_t>& worklist);
 
     /**
-     * Get instruction size at PC
-     *
-     * @param pc Program counter
-     * @return Instruction size in bytes, or 0 if invalid
-     */
-    uint32_t getInstrSize(uint32_t pc) const;
-
-    /**
-     * Get jump target for branch instructions
-     *
-     * @param pc Program counter of jump instruction
-     * @param instrSize Instruction size
-     * @return Target PC, or pc + instrSize (fallthrough) if invalid
-     */
-    uint32_t getJumpTarget(uint32_t pc, uint32_t instrSize) const;
-
-    /**
      * Check if PC is at instruction boundary
      *
      * @param pc Program counter to check
      * @return true if PC is at instruction boundary
      */
     bool isInstructionBoundary(uint32_t pc) const;
-
-    /**
-     * Check if opcode is a jump/branch instruction
-     *
-     * @param opcode Opcode byte
-     * @return true if instruction is a jump or branch
-     */
-    static bool isJump(uint8_t opcode);
-
-    /**
-     * Check if opcode is a terminator (doesn't fall through)
-     *
-     * @param opcode Opcode byte
-     * @return true if instruction terminates basic block
-     */
-    static bool isTerminator(uint8_t opcode);
 };

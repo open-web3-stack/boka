@@ -27,7 +27,7 @@ public func invokePVM(
             )
 
             switch result.exitReason {
-            case .pageFault:
+            case .pageFault, .panic(.invalidDynamicJump), .panic(.invalidBranch):
                 return (.panic(.trap), result.gasUsed, nil)
             default:
                 return (result.exitReason, result.gasUsed, result.outputData)
@@ -46,8 +46,12 @@ public func invokePVM(
             case .outOfGas:
                 return (.outOfGas, gasUsed, nil)
             case .halt:
-                let (addr, len): (UInt32, UInt32) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-                let output = try? state.readMemory(address: addr, length: Int(len))
+                // Ψ_M uses the full register values for the return range.
+                let (addr, len): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
+                guard let address = UInt32(exactly: addr), len <= UInt32.max, addr + len <= 1 << 32 else {
+                    return (.halt, gasUsed, Data())
+                }
+                let output = try? state.readMemory(address: address, length: Int(len))
                 return (.halt, gasUsed, output ?? Data())
             case .panic(.trap):
                 return (.panic(.trap), gasUsed, nil)

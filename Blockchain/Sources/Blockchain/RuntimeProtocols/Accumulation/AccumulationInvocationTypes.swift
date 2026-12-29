@@ -1,5 +1,6 @@
 import Codec
 import Foundation
+import PolkaVM
 import Utils
 
 // MARK: Inputs
@@ -126,6 +127,7 @@ public struct AccumulateState: Sendable {
     public var alwaysAcc: [ServiceIndex: Gas]
 
     public var entropy: Data32 // eta'_0
+    let executionMode: ExecutionMode
 
     public func copy() -> AccumulateState {
         AccumulateState(
@@ -138,6 +140,7 @@ public struct AccumulateState: Sendable {
             registrar: registrar,
             alwaysAcc: alwaysAcc,
             entropy: entropy,
+            executionMode: executionMode,
         )
     }
 }

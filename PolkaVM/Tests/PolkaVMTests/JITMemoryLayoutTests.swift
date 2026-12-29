@@ -10,6 +10,18 @@ import Testing
 /// - Total size is significantly less than 4GB
 @Suite
 struct JITMemoryLayoutTests {
+    @Test(arguments: [0, 1, 4096, 4097, 1 << 24])
+    func sparseMappingCoversInput(length: Int) throws {
+        let config = DefaultPvmConfig()
+        let blob = ProgramBlobBuilder.createStandardProgram(programCode: Data([0, 0, 2, 50, 0, 1]))
+        let program = try StandardProgram(blob: blob, argumentData: Data(count: length))
+        let layout = try JITMemoryLayout(standardProgram: program)
+        let end = length == 0 ? config.pvmProgramInitStackBaseAddress :
+            config.pvmProgramInitInputStartAddress + ((length + 4095) / 4096) * 4096
+        #expect(layout.mappedSize == end)
+        #expect(layout.zones.allSatisfy { $0.size == 0 || $0.originalBase + $0.size <= layout.mappedSize })
+    }
+
     // MARK: - Zone Extraction Tests
 
     @Test

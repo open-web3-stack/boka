@@ -81,7 +81,7 @@ typedef uint32_t (* _Nonnull JITHostFunctionFn)(
 // Table passed as `invocationContext` to JIT-compiled functions
 struct JITHostFunctionTable {
     JITHostFunctionFn dispatchHostCall;
-    void* _Nonnull ownerContext; // Opaque pointer to Swift ExecutorBackendJIT
+    void* _Nonnull ownerContext; // Opaque pointer to Swift JITExecutionContext
     void* _Nullable invocationContext; // Opaque pointer to InvocationContext
 
     // Jump table support for JumpInd instruction
@@ -124,6 +124,8 @@ extern "C" void* _Nonnull createRuntimeContext() noexcept;
 
 // Destroy a RuntimeContext (called from Swift)
 extern "C" void destroyRuntimeContext(void* _Nonnull context) noexcept;
+
+extern "C" size_t jitReservedSize(void* _Nonnull context) noexcept;
 
 // Get dispatcher jump table for a compiled function
 // Returns pointer to array of code addresses, or null if not found

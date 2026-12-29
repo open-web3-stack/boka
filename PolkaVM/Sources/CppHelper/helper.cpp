@@ -10,6 +10,10 @@ using namespace PVM;
 
 RuntimeContext::RuntimeContext() : runtime(new asmjit::JitRuntime()) {}
 
+extern "C" size_t jitReservedSize(void* _Nonnull context) noexcept {
+    return static_cast<RuntimeContext*>(context)->runtime->allocator().statistics().reserved_size();
+}
+
 RuntimeContext::~RuntimeContext() {
     for (auto& entry : dispatcherTables) {
         if (entry.second.first) {

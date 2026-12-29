@@ -14,13 +14,13 @@ All paths below are relative to `JAMTests/`.
 | `jamduna/` | Jamduna traces | `Tests/JAMTests/jamtestnet/JamdunaTests.swift` |
 | `fuzz/crypto/ed25519/` | Crypto edge cases | `Tests/JAMTests/crypto/Ed25519Tests.swift` |
 
-`jamtestvectors/traces/` comes from **davxy/jam-test-vectors**, including its `fuzzy` suites. `fuzz/` contains separate cases copied from **jam-conformance/jam-fuzzing** or local fuzz runs. Updating the submodule does not update `fuzz/`.
+`jamtestvectors/traces/` comes from **jam-conformance/jam-test-vectors**, including its `fuzzy` and `fuzzy_light` suites. `fuzz/` contains separate cases copied from **jam-conformance/jam-fuzzing** or local fuzz runs. Updating the submodule does not update `fuzz/`.
 
 The Swift loader uses `.w3f` for `jamtestvectors/` and `.fuzz` for `fuzz/`.
 
 ## Update released vectors
 
-Source configured in `.gitmodules`: [davxy/jam-test-vectors](https://github.com/davxy/jam-test-vectors).
+The `jamtestvectors` submodule points to [jam-conformance/jam-test-vectors](https://github.com/jam-conformance/jam-test-vectors).
 
 Run from the boka root:
 
@@ -34,18 +34,18 @@ Replace `<tag-or-commit>` with a release tag or a chosen upstream commit SHA.
 
 ## Update copied fuzz cases
 
-Source: [jam-conformance/jam-fuzzing](https://github.com/jam-conformance/jam-fuzzing).
+The [jam-conformance/jam-fuzzing reports guide](https://github.com/jam-conformance/jam-fuzzing/blob/main/reports/README.md) describes the trace layout and how to unpack archived versions.
 
-1. Fetch jam-fuzzing separately and find cases for the target GP version.
+1. Fetch `jam-fuzzing` separately. If the target version is archived under `reports/<gp-version>.tar.zst/`, unpack it first.
 2. Copy the selected case directories unchanged, including available parent/genesis steps and JSON files:
 
    ```text
-   jam-fuzzing/fuzz-reports/<gp-version>/traces/<case>/
+   jam-fuzzing/reports/<gp-version>/traces/<case>/
        → boka/JAMTests/fuzz/<gp-version>/<case>/
    ```
 
-3. Record the source commit and tiny/full configuration with the import. For local runs, record the generator version and settings.
-4. Select the new version in `FuzzTests.swift` for both interpreter and JIT tests.
+3. Record the source commit and protocol configuration with the import. For local runs, record the generator version and settings.
+4. Select the matching GP version and protocol configuration in `FuzzTests.swift`. CI selects enabled tests named `v<digits>_interpreter` and `v<digits>_jit` for each mode.
 
 If no matching fuzz reports exist:
 - Use the new vectors and their bundled block-import traces.
