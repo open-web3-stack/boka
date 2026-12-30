@@ -6,6 +6,7 @@ import Utils
 private let logger = Logger(label: "RefineContext")
 
 public struct InnerPvm {
+    public let handle: UInt64
     public let program: ProgramCode
     public var memory: GeneralMemory
     public var pc: UInt32
@@ -14,12 +15,22 @@ public struct InnerPvm {
 
 public final class RefineContext: InvocationContext {
     public class RefineContextType {
+        var modules: [UInt64: ProgramCode] = [:]
+        // Machines keep their module handle reserved after the module is expunged.
+        var handles: Set<UInt64>
         var pvms: [UInt64: InnerPvm]
         var exports: [Data4104]
 
         init(pvms: [UInt64: InnerPvm], exports: [Data4104]) {
+            handles = Set(pvms.values.map(\.handle))
             self.pvms = pvms
             self.exports = exports
+        }
+
+        func releaseIfUnused(_ handle: UInt64) {
+            if modules[handle] == nil, !pvms.values.contains(where: { $0.handle == handle }) {
+                handles.remove(handle)
+            }
         }
     }
 
@@ -85,6 +96,8 @@ public final class RefineContext: InvocationContext {
             .call(config: config, state: state)
         case Export.identifier:
             return await Export(context: context, exportSegmentOffset: exportSegmentOffset).call(config: config, state: state)
+        case Compile.identifier:
+            return await Compile(refine: self).call(config: config, state: state)
         case Machine.identifier:
             return await Machine(context: context).call(config: config, state: state)
         case Peek.identifier:

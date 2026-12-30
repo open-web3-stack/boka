@@ -11,7 +11,7 @@ private let logger = Logger(label: "HostCalls.Accumulate")
 /// Set privileged services details
 public class Bless: HostCall {
     public static var identifier: UInt8 {
-        15
+        16
     }
 
     public let x: AccumulateResultContext
@@ -22,53 +22,53 @@ public class Bless: HostCall {
 
     public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
         let regs: [UInt64] = state.readRegisters(in: 7 ..< 13)
-
-        var assigners: ConfigFixedSizeArray<ServiceIndex, ProtocolConfig.TotalNumberOfCores>?
-        if state.isMemoryReadable(address: regs[1], length: 4 * config.value.totalNumberOfCores) {
-            assigners = try JamDecoder.decode(
-                ConfigFixedSizeArray<ServiceIndex, ProtocolConfig.TotalNumberOfCores>.self,
-                from: state.readMemory(address: regs[1], length: 4 * config.value.totalNumberOfCores),
-                withConfig: config,
-            )
-        }
-
-        var alwaysAcc: [ServiceIndex: Gas]?
-        let length = 12 * Int(regs[5])
-        if state.isMemoryReadable(address: regs[4], length: length) {
-            alwaysAcc = [:]
-            let data = try state.readMemory(address: regs[4], length: length)
-            for i in stride(from: 0, to: length, by: 12) {
-                let serviceIndex = ServiceIndex(data[i ..< i + 4].decode(UInt32.self))
-                let gas = Gas(data[i + 4 ..< i + 12].decode(UInt64.self))
-                alwaysAcc![serviceIndex] = gas
+        let old = x.state
+        let manager = regs[0] == .max ? UInt64(old.manager) : regs[0]
+        let designator = regs[2] == .max ? UInt64(old.designator) : regs[2]
+        let registrar = regs[3] == .max ? UInt64(old.registrar) : regs[3]
+        var assigners = old.assigners
+        var permitted = manager == old.manager && (designator == old.designator || x.serviceIndex == old.designator)
+            && (registrar == old.registrar || x.serviceIndex == old.registrar)
+        if regs[1] != .max {
+            let data = try state.hostData(address: regs[1], length: UInt64(assigners.count) * 4)
+            for core in assigners.indices {
+                let offset = data.startIndex + 4 * core
+                let id = data[offset ..< offset + 4].decode(UInt32.self)
+                if id != .max, id != assigners[core] {
+                    if x.serviceIndex != assigners[core] { permitted = false }
+                    assigners[core] = id
+                }
             }
         }
-
-        if alwaysAcc == nil || assigners == nil {
-            throw VMInvocationsError.panic
-        } else if ![regs[0], regs[2], regs[3]].allSatisfy({ $0 >= 0 && $0 <= UInt32.max }) {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.WHO.rawValue)
-        } else {
-            logger.debug("manager: \(regs[0])")
-            logger.debug("assigners: \(String(describing: assigners))")
-            logger.debug("designator: \(regs[2])")
-            logger.debug("registrar: \(regs[3])")
-            logger.debug("alwaysAcc: \(String(describing: alwaysAcc))")
-
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-            x.state.manager = ServiceIndex(regs[0])
-            x.state.assigners = assigners!
-            x.state.designator = ServiceIndex(regs[2])
-            x.state.registrar = ServiceIndex(regs[3])
-            x.state.alwaysAcc = alwaysAcc!
+        var alwaysAcc = old.alwaysAcc
+        if regs[4] != .max {
+            let (length, overflow) = regs[5].multipliedReportingOverflow(by: 12)
+            guard !overflow else { throw VMInvocationsError.panic }
+            let data = try state.hostData(address: regs[4], length: length)
+            alwaysAcc = [:]
+            for i in stride(from: data.startIndex, to: data.endIndex, by: 12) {
+                let service = data[i ..< i + 4].decode(UInt32.self)
+                guard alwaysAcc[service] == nil else { return state.hostResult(.HUH) }
+                alwaysAcc[service] = Gas(data[i + 4 ..< i + 12].decode(UInt64.self))
+            }
+            permitted = permitted && alwaysAcc == old.alwaysAcc
         }
+        guard x.serviceIndex == old.manager || permitted else { return state.hostResult(.HUH) }
+        guard let manager = ServiceIndex(exactly: manager), let designator = ServiceIndex(exactly: designator),
+              let registrar = ServiceIndex(exactly: registrar) else { return state.hostResult(.WHO) }
+        x.state.manager = manager
+        x.state.assigners = assigners
+        x.state.designator = designator
+        x.state.registrar = registrar
+        x.state.alwaysAcc = alwaysAcc
+        state.hostResult(.OK)
     }
 }
 
 /// Assign the authorization queue for a core
 public class Assign: HostCall {
     public static var identifier: UInt8 {
-        16
+        17
     }
 
     public let x: AccumulateResultContext
@@ -115,7 +115,7 @@ public class Assign: HostCall {
 /// Designate the new validator queue
 public class Designate: HostCall {
     public static var identifier: UInt8 {
-        17
+        18
     }
 
     public let x: AccumulateResultContext
@@ -158,7 +158,7 @@ public class Designate: HostCall {
 /// Save a checkpoint
 public class Checkpoint: HostCall {
     public static var identifier: UInt8 {
-        18
+        19
     }
 
     public let x: AccumulateResultContext
@@ -184,7 +184,7 @@ public class Checkpoint: HostCall {
 /// Create a new service account
 public class New: HostCall {
     public static var identifier: UInt8 {
-        19
+        20
     }
 
     public let x: AccumulateResultContext
@@ -275,7 +275,7 @@ public class New: HostCall {
 /// Upgrade a service account
 public class Upgrade: HostCall {
     public static var identifier: UInt8 {
-        20
+        21
     }
 
     public let x: AccumulateResultContext
@@ -306,7 +306,7 @@ public class Upgrade: HostCall {
 /// Make a transfer
 public class Transfer: HostCall {
     public static var identifier: UInt8 {
-        21
+        22
     }
 
     public let x: AccumulateResultContext
@@ -385,7 +385,7 @@ public class Transfer: HostCall {
 /// Eject (remove) a service account
 public class Eject: HostCall {
     public static var identifier: UInt8 {
-        22
+        23
     }
 
     public let x: AccumulateResultContext
@@ -444,7 +444,7 @@ public class Eject: HostCall {
 /// Query preimage lookup history
 public class Query: HostCall {
     public static var identifier: UInt8 {
-        23
+        24
     }
 
     public let x: AccumulateResultContext
@@ -494,7 +494,7 @@ public class Query: HostCall {
 /// Solicit data to be made available in-core (through preimage lookups)
 public class Solicit: HostCall {
     public static var identifier: UInt8 {
-        24
+        25
     }
 
     public let x: AccumulateResultContext
@@ -574,7 +574,7 @@ public class Solicit: HostCall {
 /// Cancel, mark unavailable, or expunge a preimage lookup
 public class Forget: HostCall {
     public static var identifier: UInt8 {
-        25
+        26
     }
 
     public let x: AccumulateResultContext
@@ -643,7 +643,7 @@ public class Forget: HostCall {
 /// Set the service's accumulation output hash
 public class Yield: HostCall {
     public static var identifier: UInt8 {
-        26
+        27
     }
 
     public let x: AccumulateResultContext
@@ -667,7 +667,7 @@ public class Yield: HostCall {
 /// Queue a requested preimage for integration after accumulation
 public class Provide: HostCall {
     public static var identifier: UInt8 {
-        27
+        28
     }
 
     public let x: AccumulateResultContext

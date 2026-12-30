@@ -1,3 +1,4 @@
+import Foundation
 import PolkaVM
 import TracingUtils
 import Utils
@@ -41,7 +42,7 @@ extension HostCall {
         }
     }
 
-    /// GP 0.8.0 host-call charge, evaluated from input registers before executing the call.
+    /// Host-call charge, evaluated from input registers before executing the call.
     /// Memory-dependent charges round byte lengths up to words; invoke additionally accounts
     /// for the inner VM's forwarded gas in its own implementation.
     public func gasCost(state: VMState) -> Gas {
@@ -77,12 +78,18 @@ extension HostCall {
         case 8:
             return Gas(3521)
         case 9:
-            return Gas(1862) + memory(112, 8)
+            switch register(7) {
+            case 0: return Gas(1862) + memory(264, 9)
+            case 1: return Gas(1862) + memory(366, 9)
+            default: return Gas(1862)
+            }
         case 10:
-            return Gas(377) + memory(336, 10)
+            return Gas(1862)
         case 11:
-            return Gas(297) + memory(224, 10)
+            return Gas(377) + memory(336, 10)
         case 12:
+            return Gas(297) + memory(224, 10)
+        case 13:
             switch register(10) {
             case 0:
                 return Gas(212) + Gas(register(9)) * 118
@@ -93,38 +100,60 @@ extension HostCall {
             default:
                 return Gas(80)
             }
-        case 13:
-            return Gas(968)
         case 14:
-            return Gas(335)
+            return Gas(968)
         case 15:
-            return Gas(422) + Gas(register(12)) * 20
+            return Gas(335)
         case 16:
-            return Gas(1818)
+            return Gas(422) + Gas(register(12)) * 20
         case 17:
-            return Gas(1100) + Gas(register(8)) * 302
+            return Gas(1818)
         case 18:
-            return Gas(103)
+            return Gas(1100) + Gas(register(8)) * 302
         case 19:
-            return Gas(3855)
+            return Gas(103)
         case 20:
-            return Gas(1028)
+            return Gas(3855)
         case 21:
-            return Gas(575)
+            return Gas(1028)
         case 22:
-            return Gas(458)
+            return Gas(575)
         case 23:
-            return Gas(643)
+            return Gas(458)
         case 24:
-            return Gas(2193)
+            return Gas(643)
         case 25:
-            return Gas(3250)
+            return Gas(2193)
         case 26:
-            return Gas(98)
+            return Gas(3250)
         case 27:
+            return Gas(98)
+        case 28:
             return Gas(3980) + memory(2264, 9)
+        case 29:
+            return Gas(1000)
         default:
             return Gas(1000)
         }
+    }
+}
+
+extension VMState {
+    func hostResult(_ code: HostCallResultCode) {
+        writeRegister(Registers.Index(raw: 7), code.rawValue)
+    }
+
+    func selectedService(_ register: UInt8, caller: ServiceIndex) -> ServiceIndex? {
+        let raw: UInt64 = readRegister(Registers.Index(raw: register))
+        return raw == .max ? caller : ServiceIndex(exactly: raw)
+    }
+
+    func hostData(address: UInt64, length: UInt64) throws -> Data {
+        guard length != 0 else { return Data() }
+        let end = UInt64(1) << 32
+        guard address < end, length <= end - address,
+              let data = try? readMemory(address: address, length: Int(length))
+        else { throw VMInvocationsError.panic }
+        return data
     }
 }
