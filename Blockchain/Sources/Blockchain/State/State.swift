@@ -435,7 +435,9 @@ extension State: ServiceAccounts {
             throw StateError.accountNotFound(index: index)
         }
 
-        oldAccount.updateFootprintStorage(key: key, oldValue: oldValue, newValue: value)
+        guard oldAccount.updateFootprintStorage(key: key, oldValue: oldValue, newValue: value) else {
+            throw StateError.footprintOverflow(index: index)
+        }
         layer[serviceAccount: index] = oldAccount
 
         // update value
@@ -468,7 +470,9 @@ extension State: ServiceAccounts {
             throw StateError.accountNotFound(index: index)
         }
 
-        oldAccount.updateFootprintPreimage(oldValue: oldValue, newValue: value, length: length)
+        guard oldAccount.updateFootprintPreimage(oldValue: oldValue, newValue: value, length: length) else {
+            throw StateError.footprintOverflow(index: index)
+        }
         layer[serviceAccount: index] = oldAccount
 
         // update value
@@ -592,6 +596,7 @@ extension State: CustomStringConvertible {
 
 public enum StateError: Error {
     case accountNotFound(index: ServiceIndex)
+    case footprintOverflow(index: ServiceIndex)
     case backendError(String)
 }
 

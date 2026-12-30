@@ -70,7 +70,7 @@ extension HostCall {
         case 4:
             return Gas(2407) + memory(1736, 9) + memory(248, 12)
         case 5:
-            return Gas(2442) + memory(3358, 8) + memory(216, 10)
+            return Gas(2442) + memory(3358, 9) + memory(216, 11)
         case 6:
             return Gas(703)
         case 7:

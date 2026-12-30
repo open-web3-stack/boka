@@ -21,11 +21,17 @@ public func accumulate(
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
-    let transfers = arguments.compactMap(\.deferredTransfers)
-    let transferAmount = transfers.reduce(Balance(0)) { $0 + $1.amount }
-    if transferAmount.value > 0 {
-        accumulatingAccountDetails.balance += transferAmount
-        logger.debug("updating balance for service \(serviceIndex): \(accumulatingAccountDetails.balance)")
+    var credited = false
+    for argument in arguments {
+        guard let transfer = argument.deferredTransfers else { continue }
+        if transfer.destinationSupervisor {
+            accumulatingAccountDetails.supervisorBalance += transfer.amount
+        } else {
+            accumulatingAccountDetails.balance += transfer.amount
+        }
+        credited = true
+    }
+    if credited {
         state.accounts.set(serviceAccount: serviceIndex, account: accumulatingAccountDetails)
     }
 

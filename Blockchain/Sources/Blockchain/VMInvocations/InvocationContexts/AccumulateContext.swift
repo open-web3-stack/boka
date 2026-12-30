@@ -63,6 +63,8 @@ public final class AccumulateContext: InvocationContext {
             return await Checkpoint(x: context.x, y: context.y).call(config: config, state: state)
         case New.identifier:
             return await New(x: context.x, timeslot: timeslot).call(config: config, state: state)
+        case Supervisor.identifier:
+            return await Supervisor(x: context.x).call(config: config, state: state)
         case Upgrade.identifier:
             return await Upgrade(x: context.x).call(config: config, state: state)
         case Transfer.identifier:

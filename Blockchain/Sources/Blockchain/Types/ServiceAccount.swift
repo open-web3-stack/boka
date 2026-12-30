@@ -8,8 +8,38 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
     /// c
     public var codeHash: Data32
 
+    public var supervisor: ServiceIndex
+    public var supervisorCreationSlot: TimeslotIndex
+
     /// b
     public var balance: Balance
+    public var supervisorBalance: Balance
+
+    public var totalBalance: Balance { balance + supervisorBalance }
+
+    func effectiveSupervisor(of index: ServiceIndex, in accounts: ServiceAccounts) async throws -> ServiceIndex {
+        guard supervisor != index,
+              try await accounts.get(serviceAccount: supervisor)?.createdAt == supervisorCreationSlot
+        else { return index }
+        return supervisor
+    }
+
+    func permits(_ caller: ServiceIndex, for index: ServiceIndex, in accounts: ServiceAccounts, supervisorOnly: Bool = false) async throws -> Bool {
+        if caller == index, !supervisorOnly { return true }
+        guard caller == supervisor || caller == index else { return false }
+        return try await effectiveSupervisor(of: index, in: accounts) == caller
+    }
+
+    mutating func debit(_ amount: Balance, protected: Bool) -> Bool {
+        if protected {
+            guard supervisorBalance >= amount else { return false }
+            supervisorBalance -= amount
+        } else {
+            guard balance >= amount else { return false }
+            balance -= amount
+        }
+        return true
+    }
 
     /// g
     public var minItemGas: Gas
@@ -43,44 +73,39 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
         return max(Balance(0), base + items + bytes - gratisStorage)
     }
 
-    public mutating func updateFootprintStorage(key: Data, oldValue: Data?, newValue: Data?) {
-        if let oldValue {
-            if let newValue {
-                // replace: update byte count difference
-                totalByteLength = totalByteLength - UInt64(oldValue.count) + UInt64(newValue.count)
-            } else {
-                // remove: decrease count and bytes
-                itemsCount = UInt32(max(0, Int(itemsCount) - 1))
-                totalByteLength = UInt64(max(0, Int(totalByteLength) - (34 + oldValue.count + key.count)))
-            }
-        } else {
-            if let newValue {
-                // add: increase count and bytes
-                itemsCount += 1
-                totalByteLength = totalByteLength + 34 + UInt64(newValue.count) + UInt64(key.count)
-            }
+    @discardableResult
+    public mutating func updateFootprintStorage(key: Data, oldValue: Data?, newValue: Data?) -> Bool {
+        let overhead = 34 + UInt64(key.count)
+        let removed = oldValue.map { overhead + UInt64($0.count) } ?? 0
+        let added = newValue.map { overhead + UInt64($0.count) } ?? 0
+        let (bytes, overflow) = (totalByteLength - min(removed, totalByteLength)).addingReportingOverflow(added)
+        guard !overflow else { return false }
+        if oldValue == nil, newValue != nil {
+            guard itemsCount < .max else { return false }
+            itemsCount += 1
+        } else if oldValue != nil, newValue == nil, itemsCount > 0 {
+            itemsCount -= 1
         }
+        totalByteLength = bytes
+        return true
     }
 
+    @discardableResult
     public mutating func updateFootprintPreimage(
         oldValue: StateKeys.ServiceAccountLookupKey.Value?,
         newValue: StateKeys.ServiceAccountLookupKey.Value?,
         length: UInt32,
-    ) {
-        if oldValue != nil {
-            // replace: no change on footprint
-            // remove: decrease count and bytes
-            if newValue == nil {
-                itemsCount = UInt32(max(0, Int(itemsCount) - 2))
-                totalByteLength = UInt64(max(0, Int(totalByteLength) - (81 + Int(length))))
-            }
-        } else {
-            if newValue != nil {
-                // add: increase count and bytes
-                itemsCount += 2
-                totalByteLength = totalByteLength + 81 + UInt64(length)
-            }
+    ) -> Bool {
+        let bytes = 81 + UInt64(length)
+        if oldValue != nil, newValue == nil {
+            itemsCount -= min(itemsCount, 2)
+            totalByteLength -= min(totalByteLength, bytes)
+        } else if oldValue == nil, newValue != nil {
+            guard itemsCount <= .max - 2, totalByteLength <= .max - bytes else { return false }
+            itemsCount += 2
+            totalByteLength += bytes
         }
+        return true
     }
 }
 
@@ -102,8 +127,12 @@ public struct ServiceAccount: Sendable, Equatable, Codable {
     /// c
     public var codeHash: Data32
 
+    public var supervisor: ServiceIndex
+    public var supervisorCreationSlot: TimeslotIndex
+
     /// b
     public var balance: Balance
+    public var supervisorBalance: Balance
 
     /// g
     public var minItemGas: Gas
@@ -129,7 +158,10 @@ public struct ServiceAccount: Sendable, Equatable, Codable {
         preimages: [Data32: Data],
         lookup: [HashAndLength: LimitedSizeArray<TimeslotIndex, ConstInt0, ConstInt3>],
         codeHash: Data32,
+        supervisor: ServiceIndex,
+        supervisorCreationSlot: TimeslotIndex,
         balance: Balance,
+        supervisorBalance: Balance,
         minItemGas: Gas,
         minDeferredTransferGas: Gas,
         gratisStorage: Balance,
@@ -142,7 +174,10 @@ public struct ServiceAccount: Sendable, Equatable, Codable {
         self.preimages = preimages
         self.lookup = lookup
         self.codeHash = codeHash
+        self.supervisor = supervisor
+        self.supervisorCreationSlot = supervisorCreationSlot
         self.balance = balance
+        self.supervisorBalance = supervisorBalance
         self.minItemGas = minItemGas
         self.minDeferredTransferGas = minDeferredTransferGas
         self.gratisStorage = gratisStorage
@@ -155,7 +190,10 @@ public struct ServiceAccount: Sendable, Equatable, Codable {
         ServiceAccountDetails(
             version: version,
             codeHash: codeHash,
+            supervisor: supervisor,
+            supervisorCreationSlot: supervisorCreationSlot,
             balance: balance,
+            supervisorBalance: supervisorBalance,
             minItemGas: minItemGas,
             minDeferredTransferGas: minDeferredTransferGas,
             totalByteLength: totalByteLength,
@@ -177,7 +215,10 @@ extension ServiceAccount: Dummy {
             preimages: [:],
             lookup: [:],
             codeHash: Data32(),
+            supervisor: 0,
+            supervisorCreationSlot: 0,
             balance: Balance(0),
+            supervisorBalance: Balance(0),
             minItemGas: Gas(0),
             minDeferredTransferGas: Gas(0),
             gratisStorage: Balance(0),
@@ -196,7 +237,7 @@ extension ServiceAccount {
 
     // o: the total number of octets used in storage
     public var totalByteLength: UInt64 {
-        let lookupBytes = lookup.keys.reduce(into: 0) { $0 += 81 + $1.length }
+        let lookupBytes = lookup.keys.reduce(into: UInt64(0)) { $0 += 81 + UInt64($1.length) }
         let storageBytes = storage.enumerated().reduce(into: 0) { $0 += 34 + $1.element.key.count + $1.element.value.count }
         return UInt64(lookupBytes) + UInt64(storageBytes)
     }

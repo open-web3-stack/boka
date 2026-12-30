@@ -337,65 +337,18 @@ public class Write: HostCall {
     }
 
     public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let keyAddr: UInt32 = state.readRegister(Registers.Index(raw: 7))
-        let keyLength: UInt32 = state.readRegister(Registers.Index(raw: 8))
-        let valueAddr: UInt32 = state.readRegister(Registers.Index(raw: 9))
-        let valueLength: UInt32 = state.readRegister(Registers.Index(raw: 10))
-
-        if !state.isMemoryReadable(address: keyAddr, length: Int(keyLength)) {
-            throw VMInvocationsError.panic
-        }
-
-        logger.debug(
-            "keyAddr: \(keyAddr), keyLength: \(keyLength), valueAddr: \(valueAddr), valueLength: \(valueLength), service: \(serviceIndex)",
-        )
-
-        let key = try state.readMemory(address: keyAddr, length: Int(keyLength))
-
-        if valueLength != 0, !state.isMemoryReadable(address: valueAddr, length: Int(valueLength)) {
-            throw VMInvocationsError.panic
-        }
-
-        logger.debug("key: \(key.toDebugHexString())")
-
-        let accountDetails = try await serviceAccounts.value.get(serviceAccount: serviceIndex)
-
-        guard var accountDetails else {
-            throw VMInvocationsError.panic
-        }
-
-        let newValue: Data? = if valueLength == 0 {
-            nil
-        } else {
-            try state.readMemory(address: valueAddr, length: Int(valueLength))
-        }
-
-        // update footprint for threshold balance check
-        let oldValue = try await serviceAccounts.value.get(serviceAccount: serviceIndex, storageKey: key)
-        accountDetails.updateFootprintStorage(key: key, oldValue: oldValue, newValue: newValue)
-
-        if accountDetails.thresholdBalance(config: config) > accountDetails.balance {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.FULL.rawValue)
-        } else {
-            let l = if let value = oldValue {
-                UInt64(value.count)
-            } else {
-                HostCallResultCode.NONE.rawValue
-            }
-            logger.debug("l: \(l), is none: \(l == HostCallResultCode.NONE.rawValue)")
-            state.writeRegister(Registers.Index(raw: 7), l)
-            if let newValue {
-                logger.debug("writing key: \(key.toDebugHexString()), val: \(newValue.toDebugHexString()), len: \(newValue.count)")
-            } else {
-                logger.debug("deleting key: \(key.toDebugHexString())")
-            }
-            serviceAccounts.set(
-                serviceAccount: serviceIndex,
-                storageKey: key,
-                value: newValue,
-                updatedAccount: accountDetails,
-            )
-        }
+        let regs: [UInt64] = state.readRegisters(in: 8 ..< 12)
+        let key = try state.hostData(address: regs[0], length: regs[1])
+        let newValue = regs[3] == 0 ? nil : try state.hostData(address: regs[2], length: regs[3])
+        let accounts = serviceAccounts.value
+        guard let index = state.selectedService(7, caller: serviceIndex), var account = try await accounts.get(serviceAccount: index)
+        else { return state.hostResult(.WHO) }
+        guard try await account.permits(serviceIndex, for: index, in: accounts) else { return state.hostResult(.HUH) }
+        let oldValue = try await accounts.get(serviceAccount: index, storageKey: key)
+        guard account.updateFootprintStorage(key: key, oldValue: oldValue, newValue: newValue),
+              account.totalBalance >= account.thresholdBalance(config: config) else { return state.hostResult(.FULL) }
+        serviceAccounts.set(serviceAccount: index, storageKey: key, value: newValue, updatedAccount: account)
+        state.writeRegister(Registers.Index(raw: 7), oldValue.map { UInt64($0.count) } ?? HostCallResultCode.NONE.rawValue)
     }
 }
 
@@ -429,7 +382,10 @@ public class Info: HostCall {
         if let account {
             value = try JamEncoder.encode(
                 account.codeHash,
+                account.supervisor,
+                account.supervisorCreationSlot,
                 account.balance,
+                account.supervisorBalance,
                 account.thresholdBalance(config: config),
                 account.minItemGas,
                 account.minDeferredTransferGas,
@@ -446,8 +402,8 @@ public class Info: HostCall {
 
         let reg9: UInt64 = state.readRegister(Registers.Index(raw: 9))
         let reg10: UInt64 = state.readRegister(Registers.Index(raw: 10))
-        let first = min(Int(reg9), value?.count ?? 0)
-        let len = min(Int(reg10), (value?.count ?? 0) - first)
+        let first = min(Int(clamping: reg9), value?.count ?? 0)
+        let len = min(Int(clamping: reg10), (value?.count ?? 0) - first)
 
         let isWritable = state.isMemoryWritable(address: o, length: len)
 

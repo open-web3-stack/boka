@@ -40,6 +40,7 @@ struct AccumulationCoreTests {
         let transfers = DeferredTransfers(
             sender: 1,
             destination: 2,
+            destinationSupervisor: true,
             amount: Balance(300),
             memo: data128(4),
             gasLimit: Gas(500),
@@ -54,6 +55,7 @@ struct AccumulationCoreTests {
         #expect(decoded.operandTuple == nil)
         #expect(decoded.deferredTransfers?.sender == transfers.sender)
         #expect(decoded.deferredTransfers?.destination == transfers.destination)
+        #expect(decoded.deferredTransfers?.destinationSupervisor == true)
         #expect(decoded.deferredTransfers?.amount == transfers.amount)
         #expect(decoded.deferredTransfers?.memo == transfers.memo)
         #expect(decoded.deferredTransfers?.gasLimit == transfers.gasLimit)
@@ -64,6 +66,26 @@ struct AccumulationCoreTests {
         #expect(throws: DecodingError.self) {
             _ = try JamDecoder.decode(AccumulationInput.self, from: JamEncoder.encode(UInt(2)))
         }
+    }
+
+    @Test
+    func footprintOverflowDoesNotMutateAccount() {
+        var account = ServiceAccount.dummy(config: config).toDetails()
+        account.totalByteLength = .max
+        let key = Data([1])
+        let value = Data([2])
+        let storageBytes = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)
+        let requestBytes = account.updateFootprintPreimage(oldValue: nil, newValue: [], length: 1)
+        #expect(!storageBytes && !requestBytes)
+        #expect(account.itemsCount == 0)
+        #expect(account.totalByteLength == .max)
+        account.totalByteLength = 0
+        account.itemsCount = .max
+        let storageItems = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)
+        let requestItems = account.updateFootprintPreimage(oldValue: nil, newValue: [], length: 1)
+        #expect(!storageItems && !requestItems)
+        #expect(account.itemsCount == .max)
+        #expect(account.totalByteLength == 0)
     }
 
     @Test
