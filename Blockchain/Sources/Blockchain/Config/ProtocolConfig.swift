@@ -29,13 +29,13 @@ public struct ProtocolConfig: Sendable, Codable, Equatable {
     /// following tranche for each no-show in the previous.
     public var auditBiasFactor: Int
 
-    /// GA = 10,000,000: The gas allocated to invoke a work-report's Accumulation logic.
+    /// GA = 47,000,000: The gas allocated to invoke a work-report's Accumulation logic.
     public var workReportAccumulationGas: Gas
 
-    /// GI = 50,000,000: The gas allocated to invoke a work-package’s Is-Authorized logic.
+    /// GI = 235,000,000: The gas allocated to invoke a work-package’s Is-Authorized logic.
     public var workPackageIsAuthorizedGas: Gas
 
-    /// GR = 5,000,000,000: The gas allocated to invoke a work-package's Refine logic.
+    /// GR = 23,500,000,000: The gas allocated to invoke a work-package's Refine logic.
     public var workPackageRefineGas: Gas
 
     /// GT: The total gas allocated across for all Accumulation.
@@ -80,7 +80,7 @@ public struct ProtocolConfig: Sendable, Codable, Equatable {
     /// Initial validator count used to construct genesis and test state, not a protocol parameter.
     public var initialValidatorCount: Int
 
-    /// WA = 64,000: The maximum size of is-authorized code in octets.
+    /// WA = 196,608: The maximum size of is-authorized code in octets.
     public var maxIsAuthorizedCodeSize: Int
 
     /// WI = 13,791,360: The maximum size of work-package input data, including import implications.
@@ -712,7 +712,7 @@ extension ProtocolConfig {
             UInt16(maxWorkPackageExtrinsics),
             UInt16(preimageReplacementPeriod),
             UInt32(maxIsAuthorizedCodeSize),
-            UInt32(maxWorkBundleSize),
+            UInt32(maxEncodedWorkPackageSize),
             UInt32(maxServiceCodeSize),
             UInt32(maxWorkPackageImports),
             UInt32(maxWorkReportBlobSize),
@@ -756,20 +756,13 @@ extension ProtocolConfig {
         let maxWorkPackageExtrinsics = try decoder.decode(UInt16.self)
         let preimageReplacementPeriod = try decoder.decode(UInt16.self)
         let maxIsAuthorizedCodeSize = try decoder.decode(UInt32.self)
-        let maxWorkBundleSize = try decoder.decode(UInt32.self)
+        let maxEncodedWorkPackageSize = try decoder.decode(UInt32.self)
         let maxServiceCodeSize = try decoder.decode(UInt32.self)
         let maxWorkPackageImports = try decoder.decode(UInt32.self)
         let maxWorkReportBlobSize = try decoder.decode(UInt32.self)
         let transferMemoSize = try decoder.decode(UInt32.self)
         let maxWorkPackageExports = try decoder.decode(UInt32.self)
         let ticketSubmissionEndSlot = try decoder.decode(UInt32.self)
-
-        let bundleOverhead = 214 + 32 * Int(maxDepsInWorkReport) + 62 * Int(maxWorkItems)
-            + 35 * Int(maxWorkPackageImports) + 36 * Int(maxWorkPackageExtrinsics)
-        guard Int(maxWorkBundleSize) >= bundleOverhead else {
-            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Bundle limit is smaller than its framing overhead"))
-        }
-        let maxEncodedWorkPackageSize = Int(maxWorkBundleSize) - bundleOverhead
 
         return ProtocolConfig(
             auditTranchePeriod: 8, // A = 8
