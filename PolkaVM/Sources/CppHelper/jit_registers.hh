@@ -32,7 +32,7 @@ struct RegisterOp {
         if (size < (triple ? 3u : 2u)) return false;
         const unsigned low = lowRegister(code[1]);
         const unsigned high = std::min<unsigned>(code[1] >> 4, 12);
-        out = {PVM::opcode_from_u8(op), triple ? std::min<unsigned>(code[2], 12) : low,
+        out = {PVM::opcode_from_u8(op), triple ? lowRegister(code[2]) : low,
                triple ? low : high, high, immediate ? signedImmediate(code + 2, size - 2) : 0, immediate, unary};
         return true;
     }

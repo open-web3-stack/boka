@@ -91,7 +91,7 @@ extension CppHelper.RegisterIndex: @retroactive Equatable, @retroactive CustomSt
     }
 
     public init(r3: UInt8) {
-        self.init(value: min(r3, 12))
+        self.init(value: min(r3 & 15, 12))
     }
 
     public init(raw: UInt8) {

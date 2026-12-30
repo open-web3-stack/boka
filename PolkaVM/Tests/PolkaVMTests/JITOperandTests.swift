@@ -77,6 +77,11 @@ struct JITOperandTests {
         return registers
     }
 
+    @Test func thirdRegisterUsesLowNibble() async throws {
+        let result = try await compare([[51, 2, 21], [190, 0x22, 0xF2], [50, 0]])
+        #expect(result[Registers.Index(raw: 2)] == 42)
+    }
+
     private static let destinations: [(instruction: [UInt8], register: UInt8)] = [
         ([51, 0x92, 42], 2),
         ([51, 0x0d, 42], 12),
