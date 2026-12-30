@@ -337,18 +337,39 @@ public class Write: HostCall {
     }
 
     public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let regs: [UInt64] = state.readRegisters(in: 8 ..< 12)
-        let key = try state.hostData(address: regs[0], length: regs[1])
-        let newValue = regs[3] == 0 ? nil : try state.hostData(address: regs[2], length: regs[3])
+        let index = state.selectedService(7, caller: serviceIndex)
+        let keyAddr: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let keyLength: UInt64 = state.readRegister(Registers.Index(raw: 9))
+        let valueAddr: UInt64 = state.readRegister(Registers.Index(raw: 10))
+        let valueLength: UInt64 = state.readRegister(Registers.Index(raw: 11))
+
+        let key = try state.hostData(address: keyAddr, length: keyLength)
+        let newValue = valueLength == 0 ? nil : try state.hostData(address: valueAddr, length: valueLength)
+
         let accounts = serviceAccounts.value
-        guard let index = state.selectedService(7, caller: serviceIndex), var account = try await accounts.get(serviceAccount: index)
-        else { return state.hostResult(.WHO) }
-        guard try await account.permits(serviceIndex, for: index, in: accounts) else { return state.hostResult(.HUH) }
+        guard let index, var account = try await accounts.get(serviceAccount: index) else {
+            state.hostResult(.WHO)
+            return
+        }
+        guard try await account.permits(serviceIndex, for: index, in: accounts) else {
+            state.hostResult(.HUH)
+            return
+        }
+
         let oldValue = try await accounts.get(serviceAccount: index, storageKey: key)
         guard account.updateFootprintStorage(key: key, oldValue: oldValue, newValue: newValue),
-              account.totalBalance >= account.thresholdBalance(config: config) else { return state.hostResult(.FULL) }
+              account.totalBalance >= account.thresholdBalance(config: config)
+        else {
+            state.hostResult(.FULL)
+            return
+        }
+
         serviceAccounts.set(serviceAccount: index, storageKey: key, value: newValue, updatedAccount: account)
-        state.writeRegister(Registers.Index(raw: 7), oldValue.map { UInt64($0.count) } ?? HostCallResultCode.NONE.rawValue)
+        if let oldValue {
+            state.writeRegister(Registers.Index(raw: 7), oldValue.count)
+        } else {
+            state.hostResult(.NONE)
+        }
     }
 }
 

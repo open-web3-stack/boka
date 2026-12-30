@@ -4,7 +4,10 @@ import Utils
 public struct ValidatorKey: Sendable, Equatable, Codable, Hashable {
     /// Safrole replaces offenders with the null key. Its Ed25519 component starts with 0x02.
     public static let null = ValidatorKey(
-        bandersnatch: .init(), ed25519: Data32(Data([2]) + Data(count: 31))!, bls: .init(), metadata: .init(),
+        bandersnatch: .init(),
+        ed25519: Data32(Data([2]) + Data(count: 31))!,
+        bls: .init(),
+        metadata: .init(),
     )
 
     public enum Error: Swift.Error {

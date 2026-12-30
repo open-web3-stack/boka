@@ -79,9 +79,12 @@ extension HostCall {
             return Gas(3521)
         case 9:
             switch register(7) {
-            case 0: return Gas(1862) + memory(264, 9)
-            case 1: return Gas(1862) + memory(366, 9)
-            default: return Gas(1862)
+            case 0:
+                return Gas(1862) + memory(264, 9)
+            case 1:
+                return Gas(1862) + memory(366, 9)
+            default:
+                return Gas(1862)
             }
         case 10:
             return Gas(1862)
@@ -149,11 +152,16 @@ extension VMState {
     }
 
     func hostData(address: UInt64, length: UInt64) throws -> Data {
-        guard length != 0 else { return Data() }
+        guard length != 0 else {
+            return Data()
+        }
+
         let end = UInt64(1) << 32
         guard address < end, length <= end - address,
               let data = try? readMemory(address: address, length: Int(length))
-        else { throw VMInvocationsError.panic }
+        else {
+            throw VMInvocationsError.panic
+        }
         return data
     }
 }

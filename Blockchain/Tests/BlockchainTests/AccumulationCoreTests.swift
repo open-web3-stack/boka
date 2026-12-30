@@ -75,17 +75,27 @@ struct AccumulationCoreTests {
         supervisor.supervisor = 1
         supervisor.createdAt = 10
         accounts.set(serviceAccount: 1, account: supervisor)
+
         var junior = ServiceAccount.dummy(config: config).toDetails()
         junior.supervisor = 1
         junior.supervisorCreationSlot = 10
         accounts.set(serviceAccount: 2, account: junior)
 
-        let transfers = [ServiceIndex(2), 1, 2].map {
-            DeferredTransfers(sender: 3, destination: $0, destinationSupervisor: false, amount: Balance(1), memo: Data128(), gasLimit: Gas(1))
+        let transfers = [ServiceIndex(2), 1, 2].map { destination in
+            DeferredTransfers(
+                sender: 3,
+                destination: destination,
+                destinationSupervisor: false,
+                amount: Balance(1),
+                memo: Data128(),
+                gasLimit: Gas(1),
+            )
         }
+
         let first = try await State.partitionTransfers(transfers, services: [], accounts: accounts)
         #expect(first.ready.map(\.destination) == [2, 2])
         #expect(first.queued.map(\.destination) == [1])
+
         let second = try await State.partitionTransfers(transfers, services: [1], accounts: accounts)
         #expect(second.ready.map(\.destination) == [1])
         #expect(second.queued.map(\.destination) == [2, 2])
@@ -103,11 +113,13 @@ struct AccumulationCoreTests {
         account.totalByteLength = .max
         let key = Data([1])
         let value = Data([2])
+
         let storageBytes = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)
         let requestBytes = account.updateFootprintPreimage(oldValue: nil, newValue: [], length: 1)
         #expect(!storageBytes && !requestBytes)
         #expect(account.itemsCount == 0)
         #expect(account.totalByteLength == .max)
+
         account.totalByteLength = 0
         account.itemsCount = .max
         let storageItems = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)

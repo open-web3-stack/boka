@@ -181,7 +181,10 @@ extension Disputes {
         // A fault must contradict a definite verdict from this or a previous block.
         for fault in disputes.faults {
             guard newJudgements.badSet.contains(fault.reportHash) == fault.vote,
-                  newJudgements.goodSet.contains(fault.reportHash) != fault.vote else { throw .invalidFaults }
+                  newJudgements.goodSet.contains(fault.reportHash) != fault.vote
+            else {
+                throw .invalidFaults
+            }
         }
 
         for culprit in disputes.culprits {

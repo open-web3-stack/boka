@@ -59,29 +59,58 @@ public struct Compile: HostCall {
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
         let context = refine.context
-        guard context.handles.count < 128 else { return state.hostResult(.FULL) }
-
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 11)
-        let code: Data
-        switch regs[0] {
-        case 0:
-            code = try state.hostData(address: regs[1], length: regs[2])
-        case 1:
-            let hash = try state.hostData(address: regs[1], length: 32)
-            guard let index = state.selectedService(11, caller: refine.service),
-                  try await refine.serviceAccounts.get(serviceAccount: index) != nil,
-                  let data = try await refine.serviceAccounts.historicalLookup(
-                      serviceAccount: index,
-                      timeslot: refine.workPackage.context.lookupAnchor.timeslot,
-                      preimageHash: Data32(hash)!,
-                  ) else { return state.hostResult(.NONE) }
-            code = data.dropFirst(Int(clamping: regs[3])).prefix(Int(clamping: regs[2]))
-        default:
-            return state.hostResult(.HUH)
+        guard context.handles.count < 128 else {
+            state.hostResult(.FULL)
+            return
         }
-        guard let program = try? ProgramCode(code), (try? program.validate(pc: 0)) != nil else { return state.hostResult(.HUH) }
+
+        let mode: UInt64 = state.readRegister(Registers.Index(raw: 7))
+        let address: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let length: UInt64 = state.readRegister(Registers.Index(raw: 9))
+
+        let code: Data
+        switch mode {
+        case 0:
+            code = try state.hostData(address: address, length: length)
+        case 1:
+            let offset: UInt64 = state.readRegister(Registers.Index(raw: 10))
+            let hash = try state.hostData(address: address, length: 32)
+            guard let index = state.selectedService(11, caller: refine.service),
+                  try await refine.serviceAccounts.get(serviceAccount: index) != nil
+            else {
+                state.hostResult(.NONE)
+                return
+            }
+
+            let preimage = try await refine.serviceAccounts.historicalLookup(
+                serviceAccount: index,
+                timeslot: refine.workPackage.context.lookupAnchor.timeslot,
+                preimageHash: Data32(hash)!,
+            )
+            guard let preimage else {
+                state.hostResult(.NONE)
+                return
+            }
+            code = preimage.dropFirst(Int(clamping: offset)).prefix(Int(clamping: length))
+        default:
+            state.hostResult(.HUH)
+            return
+        }
+
+        let program: ProgramCode
+        do {
+            program = try ProgramCode(code)
+            try program.validate(pc: 0)
+        } catch {
+            state.hostResult(.HUH)
+            return
+        }
+
         var handle: UInt64 = 0
-        while !context.handles.insert(handle).inserted { handle += 1 }
+        while context.handles.contains(handle) {
+            handle += 1
+        }
+        context.handles.insert(handle)
         context.modules[handle] = program
         state.writeRegister(Registers.Index(raw: 7), handle)
     }
@@ -104,9 +133,16 @@ public class Machine: HostCall {
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.FULL.rawValue)
             return
         }
+
         let (handle, initialPC): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-        guard let program = context.modules[handle] else { return state.hostResult(.WHO) }
-        guard let pc = UInt32(exactly: initialPC), program.isValidInstructionPC(pc) else { return state.hostResult(.HUH) }
+        guard let program = context.modules[handle] else {
+            state.hostResult(.WHO)
+            return
+        }
+        guard let pc = UInt32(exactly: initialPC), program.isValidInstructionPC(pc) else {
+            state.hostResult(.HUH)
+            return
+        }
 
         var innerVmIndex: UInt64 = 0
         while context.pvms[innerVmIndex] != nil {
@@ -318,7 +354,7 @@ public class Invoke: HostCall {
     }
 }
 
-/// Expunge an inner PVM
+/// Expunge an inner PVM or a compiled module
 public class Expunge: HostCall {
     public static var identifier: UInt8 {
         15
@@ -332,13 +368,20 @@ public class Expunge: HostCall {
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
         let (mode, index): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
+
         switch mode {
         case 0:
-            guard let machine = context.pvms.removeValue(forKey: index) else { return state.hostResult(.WHO) }
+            guard let machine = context.pvms.removeValue(forKey: index) else {
+                state.hostResult(.WHO)
+                return
+            }
             context.releaseIfUnused(machine.handle)
             state.writeRegister(Registers.Index(raw: 7), machine.pc)
         case 1:
-            guard context.modules.removeValue(forKey: index) != nil else { return state.hostResult(.WHO) }
+            guard context.modules.removeValue(forKey: index) != nil else {
+                state.hostResult(.WHO)
+                return
+            }
             context.releaseIfUnused(index)
             state.hostResult(.OK)
         default:

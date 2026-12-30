@@ -120,11 +120,16 @@ extension Accumulation {
         var batchAccountChanges = AccountChanges()
         var newTransfers: [DeferredTransfers] = []
         var accepted: [(ServiceIndex, AccumulationResult)] = []
+
         for (service, output) in batchResults {
+            // Gas and preimages still count when a supervisor overrides the junior's changes.
             gasUsed.append((service, output.gasUsed))
             servicePreimageSet.formUnion(output.provide)
+
             let changes = output.state.accounts.changes
-            if supervisedChanges.contains(service), changes.altered.contains(service) { continue }
+            if supervisedChanges.contains(service), changes.altered.contains(service) {
+                continue
+            }
 
             accepted.append((service, output))
             if let commitment = output.commitment {
@@ -208,25 +213,35 @@ extension Accumulation {
 
     /// Preserve transfer order while keeping a junior and its supervisor out of the same transfer batch.
     static func partitionTransfers(
-        _ transfers: [DeferredTransfers], services: Set<ServiceIndex>, accounts: ServiceAccounts,
+        _ transfers: [DeferredTransfers],
+        services: Set<ServiceIndex>,
+        accounts: ServiceAccounts,
     ) async throws -> (ready: [DeferredTransfers], queued: [DeferredTransfers]) {
         var ready: [DeferredTransfers] = []
         var queued: [DeferredTransfers] = []
         var recipients = Set<ServiceIndex>()
         var supervisors = Set<ServiceIndex>()
+
         for transfer in transfers {
             let id = transfer.destination
             guard let account = try await accounts.get(serviceAccount: id) else {
                 ready.append(transfer)
                 continue
             }
+
             let supervisor = try await account.effectiveSupervisor(of: id, in: accounts)
-            if supervisors.contains(id) || (supervisor != id && (services.contains(supervisor) || recipients.contains(supervisor))) {
+            let isJunior = supervisor != id
+            let supervisorAccumulates = isJunior && (services.contains(supervisor) || recipients.contains(supervisor))
+
+            if supervisors.contains(id) || supervisorAccumulates {
                 queued.append(transfer)
-            } else {
-                ready.append(transfer)
-                recipients.insert(id)
-                if supervisor != id { supervisors.insert(supervisor) }
+                continue
+            }
+
+            ready.append(transfer)
+            recipients.insert(id)
+            if isJunior {
+                supervisors.insert(supervisor)
             }
         }
         return (ready, queued)
@@ -264,11 +279,18 @@ extension Accumulation {
 
         let reports = Array(workReports.prefix(i))
         var services = Set(alwaysAcc.keys)
-        for report in reports { services.formUnion(report.digests.lazy.map(\.serviceIndex)) }
-        let (ready, queued) = try await Self.partitionTransfers(transfers, services: services, accounts: state.accounts.value)
-        services.formUnion(ready.lazy.map(\.destination))
-        let n = i + ready.count + alwaysAcc.count
+        for report in reports {
+            services.formUnion(report.digests.lazy.map(\.serviceIndex))
+        }
 
+        let (ready, queued) = try await Self.partitionTransfers(
+            transfers,
+            services: services,
+            accounts: state.accounts.value,
+        )
+        services.formUnion(ready.lazy.map(\.destination))
+
+        let n = i + ready.count + alwaysAcc.count
         if n == 0 {
             return AccumulationOutput(
                 numAccumulated: 0,

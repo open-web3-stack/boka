@@ -27,6 +27,7 @@ public struct DeferredTransfers: Codable, Sendable {
     public var sender: ServiceIndex
     /// d
     public var destination: ServiceIndex
+    /// u: credit the destination's supervisor balance
     public var destinationSupervisor: Bool
     /// a
     public var amount: Balance
@@ -35,7 +36,14 @@ public struct DeferredTransfers: Codable, Sendable {
     /// g
     public var gasLimit: Gas
 
-    public init(sender: ServiceIndex, destination: ServiceIndex, destinationSupervisor: Bool, amount: Balance, memo: Data128, gasLimit: Gas) {
+    public init(
+        sender: ServiceIndex,
+        destination: ServiceIndex,
+        destinationSupervisor: Bool,
+        amount: Balance,
+        memo: Data128,
+        gasLimit: Gas,
+    ) {
         self.sender = sender
         self.destination = destination
         self.destinationSupervisor = destinationSupervisor

@@ -8,38 +8,17 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
     /// c
     public var codeHash: Data32
 
+    /// u
     public var supervisor: ServiceIndex
+
+    /// d
     public var supervisorCreationSlot: TimeslotIndex
 
     /// b
     public var balance: Balance
+
+    /// x
     public var supervisorBalance: Balance
-
-    public var totalBalance: Balance { balance + supervisorBalance }
-
-    func effectiveSupervisor(of index: ServiceIndex, in accounts: ServiceAccounts) async throws -> ServiceIndex {
-        guard supervisor != index,
-              try await accounts.get(serviceAccount: supervisor)?.createdAt == supervisorCreationSlot
-        else { return index }
-        return supervisor
-    }
-
-    func permits(_ caller: ServiceIndex, for index: ServiceIndex, in accounts: ServiceAccounts, supervisorOnly: Bool = false) async throws -> Bool {
-        if caller == index, !supervisorOnly { return true }
-        guard caller == supervisor || caller == index else { return false }
-        return try await effectiveSupervisor(of: index, in: accounts) == caller
-    }
-
-    mutating func debit(_ amount: Balance, protected: Bool) -> Bool {
-        if protected {
-            guard supervisorBalance >= amount else { return false }
-            supervisorBalance -= amount
-        } else {
-            guard balance >= amount else { return false }
-            balance -= amount
-        }
-        return true
-    }
 
     /// g
     public var minItemGas: Gas
@@ -65,6 +44,51 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
     /// p
     public var parentService: ServiceIndex
 
+    public var totalBalance: Balance {
+        balance + supervisorBalance
+    }
+
+    /// An ejected supervisor loses its role even if its service index is reused.
+    func effectiveSupervisor(of index: ServiceIndex, in accounts: ServiceAccounts) async throws -> ServiceIndex {
+        guard supervisor != index,
+              try await accounts.get(serviceAccount: supervisor)?.createdAt == supervisorCreationSlot
+        else {
+            return index
+        }
+        return supervisor
+    }
+
+    func permits(
+        _ caller: ServiceIndex,
+        for index: ServiceIndex,
+        in accounts: ServiceAccounts,
+        supervisorOnly: Bool = false,
+    ) async throws -> Bool {
+        if caller == index, !supervisorOnly {
+            return true
+        }
+        guard caller == supervisor || caller == index else {
+            return false
+        }
+
+        return try await effectiveSupervisor(of: index, in: accounts) == caller
+    }
+
+    mutating func debit(_ amount: Balance, protected: Bool) -> Bool {
+        if protected {
+            guard supervisorBalance >= amount else {
+                return false
+            }
+            supervisorBalance -= amount
+        } else {
+            guard balance >= amount else {
+                return false
+            }
+            balance -= amount
+        }
+        return true
+    }
+
     // t: the minimum, or threshold, balance needed for any given service account in terms of its storage footprint
     public func thresholdBalance(config: ProtocolConfigRef) -> Balance {
         let base = Balance(config.value.serviceMinBalance)
@@ -78,10 +102,16 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
         let overhead = 34 + UInt64(key.count)
         let removed = oldValue.map { overhead + UInt64($0.count) } ?? 0
         let added = newValue.map { overhead + UInt64($0.count) } ?? 0
-        let (bytes, overflow) = (totalByteLength - min(removed, totalByteLength)).addingReportingOverflow(added)
-        guard !overflow else { return false }
+        let remaining = totalByteLength - min(removed, totalByteLength)
+        let (bytes, overflow) = remaining.addingReportingOverflow(added)
+        guard !overflow else {
+            return false
+        }
+
         if oldValue == nil, newValue != nil {
-            guard itemsCount < .max else { return false }
+            guard itemsCount < .max else {
+                return false
+            }
             itemsCount += 1
         } else if oldValue != nil, newValue == nil, itemsCount > 0 {
             itemsCount -= 1
@@ -101,7 +131,9 @@ public struct ServiceAccountDetails: Sendable, Equatable, Codable {
             itemsCount -= min(itemsCount, 2)
             totalByteLength -= min(totalByteLength, bytes)
         } else if oldValue == nil, newValue != nil {
-            guard itemsCount <= .max - 2, totalByteLength <= .max - bytes else { return false }
+            guard itemsCount <= .max - 2, totalByteLength <= .max - bytes else {
+                return false
+            }
             itemsCount += 2
             totalByteLength += bytes
         }
@@ -127,11 +159,16 @@ public struct ServiceAccount: Sendable, Equatable, Codable {
     /// c
     public var codeHash: Data32
 
+    /// u
     public var supervisor: ServiceIndex
+
+    /// d
     public var supervisorCreationSlot: TimeslotIndex
 
     /// b
     public var balance: Balance
+
+    /// x
     public var supervisorBalance: Balance
 
     /// g
