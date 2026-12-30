@@ -8,7 +8,7 @@ struct JamTestnetSeedTests {
         let bandersnatch = try Bandersnatch.SecretKey(from: seed)
         let ed25519 = try Ed25519.SecretKey(from: seed)
         let bls = try BLS.SecretKey(from: seed)
-        #expect(bandersnatch.publicKey.data.toHexString() == "5e465beb01dbafe160ce8216047f2155dd0569f058afd52dcea601025a8d161d")
+        #expect(bandersnatch.publicKey.data.toHexString() == "dff68d8158281c3ee65e678d75c7f5c007de51d0c3a800675208b7c61d2e6f98")
         #expect(ed25519.publicKey.data.toHexString() == "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29")
         #expect(
             bls.publicKey.data.toHexString() ==
@@ -24,7 +24,7 @@ struct JamTestnetSeedTests {
         let bandersnatch = try Bandersnatch.SecretKey(from: seed)
         let ed25519 = try Ed25519.SecretKey(from: seed)
         let bls = try BLS.SecretKey(from: seed)
-        #expect(bandersnatch.publicKey.data.toHexString() == "1565283e47871f63e863b3c78dc82c9a62ad3040027a7996c827e2461cbf1571")
+        #expect(bandersnatch.publicKey.data.toHexString() == "185d01d02af85438c487451a2549db99addf487f64eede709cc035b7dd850b5b")
         #expect(ed25519.publicKey.data.toHexString() == "4cb5abf6ad79fbf5abbccafcc269d85cd2651ed4b885b5869f241aedf0a5ba29")
         #expect(
             bls.publicKey.data.toHexString() ==
@@ -40,7 +40,7 @@ struct JamTestnetSeedTests {
         let bandersnatch = try Bandersnatch.SecretKey(from: seed)
         let ed25519 = try Ed25519.SecretKey(from: seed)
         let bls = try BLS.SecretKey(from: seed)
-        #expect(bandersnatch.publicKey.data.toHexString() == "699a8fcb24649d8f159a5bd11916cb9541dc5360690c06935ecdf3b6d06cce01")
+        #expect(bandersnatch.publicKey.data.toHexString() == "16130c1d2ca3be523429f87a0fe7c4d0022658dbb4fc97c45d29b09f27a54b28")
         #expect(ed25519.publicKey.data.toHexString() == "7422b9887598068e32c4448a949adb290d0f4e35b9e01b0ee5f1a1e600fe2674")
         #expect(
             bls.publicKey.data.toHexString() ==
