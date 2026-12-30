@@ -173,7 +173,7 @@ func withoutOffenders(
     for i in validators.indices {
         let validator = validators[i]
         if offenders.contains(validator.ed25519) {
-            validators[i] = ValidatorKey() // replace to empty key
+            validators[i] = .null
         }
     }
 

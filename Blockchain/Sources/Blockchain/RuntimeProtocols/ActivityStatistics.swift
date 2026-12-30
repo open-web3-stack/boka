@@ -40,7 +40,7 @@ extension ActivityStatistics {
         item.blocks += 1
         item.tickets += UInt32(extrinsic.tickets.tickets.count)
         item.preimages += UInt32(extrinsic.preimages.preimages.count)
-        item.preimagesBytes += UInt32(extrinsic.preimages.preimages.reduce(into: 0) { $0 += $1.data.count })
+        item.preimagesBytes += UInt64(extrinsic.preimages.preimages.reduce(into: 0) { $0 += $1.data.count })
         acc[authorIndex] = item
 
         for reporter in reporters {

@@ -64,7 +64,7 @@ extension Guaranteeing {
     private func withoutOffenders(keys: [Ed25519PublicKey]) -> [Ed25519PublicKey] {
         keys.map { key in
             if offenders.contains(key) {
-                Data32()
+                ValidatorKey.null.ed25519
             } else {
                 key
             }

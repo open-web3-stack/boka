@@ -154,7 +154,6 @@ private func makeActivityExtrinsic(config: ProtocolConfigRef, report: WorkReport
         ]),
         availability: ExtrinsicAvailability(assurances: ConfigLimitedSizeArray(config: config, array: [
             ExtrinsicAvailability.AssuranceItem(
-                parentHash: data32(26),
                 assurance: assurance,
                 validatorIndex: 4,
                 signature: data64(27),
