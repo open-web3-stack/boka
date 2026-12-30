@@ -54,6 +54,49 @@ struct SafroleServiceTests {
     }
 
     @Test
+    func generateTicketWithInvalidPeers() async throws {
+        var validators = genesisState.value.nextValidators.array
+        let entropy = genesisState.value.entropyPool.t2
+        var ring: [Bandersnatch.PublicKey?] = try validators.map { try Bandersnatch.PublicKey(data: $0.bandersnatch) }
+        let signer = try #require(ring[1])
+        let secret = try #require(await keystore.get(Bandersnatch.self, publicKey: signer))
+
+        validators[0] = .null
+        // GP 0.8.1 fuzz case 1796667738_3068, slot 30, pending validator 11.
+        let invalidKey = "24774c7b3b2d744c6b8930d9fb41ec317c431567fdebfdfbd65e81b8a98503b4"
+        validators[2].bandersnatch = try #require(Data32(fromHexString: invalidKey))
+
+        let tickets = try SafroleService.generateTickets(
+            count: 1,
+            validators: validators,
+            entropy: entropy,
+            ringContext: ringContext,
+            secret: secret,
+            idx: 1,
+        )
+        let ticket = try #require(tickets.first)
+
+        ring[0] = nil
+        ring[2] = nil
+        let commitment = try Bandersnatch.RingCommitment(ring: ring, ctx: ringContext)
+        let verifier = Bandersnatch.Verifier(ctx: ringContext, commitment: commitment)
+        let input = SigningContext.safroleTicketInputData(entropy: entropy, attempt: 0)
+        let output = try verifier.ringVRFVerify(vrfInputData: input, signature: ticket.ticket.signature)
+        #expect(output == ticket.output)
+
+        #expect(throws: SafroleService.TicketGenerationError.invalidSigner) {
+            try SafroleService.generateTickets(
+                count: 1,
+                validators: validators,
+                entropy: entropy,
+                ringContext: ringContext,
+                secret: secret,
+                idx: 0,
+            )
+        }
+    }
+
+    @Test
     func generateTicketsOnEpochChange() async throws {
         // Simulate an epoch change
         let newBlock = BlockRef.dummy(config: config).mutate {
