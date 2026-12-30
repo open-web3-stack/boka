@@ -1,11 +1,11 @@
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_vrf::reexports::ark_serialize;
 use ark_vrf::suites::bandersnatch;
-use bandersnatch::{Public, RingProofParams, Secret};
+use bandersnatch::{Public, RingSetup as RingProofParams, Secret};
 
 use crate::bandersnatch_vrfs::{
-    ietf_vrf_sign, ietf_vrf_verify, ring_context, ring_vrf_sign, ring_vrf_verify, vrf_input_point,
-    IetfVrfSignature, RingCommitment,
+    ring_context, ring_members, ring_vrf_sign, ring_vrf_verify, thin_vrf_sign, thin_vrf_verify,
+    vrf_input_point, RingCommitment, ThinVrfSignature,
 };
 
 // MARK: Secret
@@ -16,7 +16,10 @@ pub extern "C" fn secret_new(seed: *const u8, seed_len: usize, out_ptr: *mut *mu
         return 1;
     }
     let seed_bytes = unsafe { std::slice::from_raw_parts(seed, seed_len) };
-    let secret = Box::new(Secret::from_seed(seed_bytes));
+    let Ok(seed) = seed_bytes.try_into() else {
+        return 2;
+    };
+    let secret = Box::new(Secret::from_seed(seed));
     unsafe {
         *out_ptr = Box::into_raw(secret);
     }
@@ -48,7 +51,7 @@ pub extern "C" fn secret_output(
     };
 
     let output = secret.output(input_point);
-    out_slice.copy_from_slice(&output.hash()[..32]);
+    out_slice.copy_from_slice(&output.hash::<32>());
     0
 }
 
@@ -206,7 +209,7 @@ pub extern "C" fn prover_ring_vrf_sign(
 
 /// out is 96 bytes
 #[no_mangle]
-pub extern "C" fn prover_ietf_vrf_sign(
+pub extern "C" fn prover_thin_vrf_sign(
     secret: *const Secret,
     vrf_input_data: *const u8,
     vrf_input_len: usize,
@@ -225,7 +228,7 @@ pub extern "C" fn prover_ietf_vrf_sign(
     let vrf_input_slice = unsafe { std::slice::from_raw_parts(vrf_input_data, vrf_input_len) };
     let aux_data_slice = unsafe { std::slice::from_raw_parts(aux_data, aux_data_len) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
-    match ietf_vrf_sign(secret, vrf_input_slice, aux_data_slice, out_slice) {
+    match thin_vrf_sign(secret, vrf_input_slice, aux_data_slice, out_slice) {
         Ok(_) => 0,
         Err(_) => 1,
     }
@@ -245,20 +248,9 @@ pub extern "C" fn ring_commitment_new_from_ring(
     }
     let ring_slice: &[*const Public] = unsafe { std::slice::from_raw_parts(ring, ring_len) };
     let ctx: &RingProofParams = unsafe { &*ctx };
-    // Backend currently requires the wrapped type (plain affine points)
-    let pts: Vec<_> = unsafe {
-        ring_slice
-            .iter()
-            .map(|pk| {
-                if pk.is_null() {
-                    RingProofParams::padding_point()
-                } else {
-                    (*(*pk)).0
-                }
-            })
-            .collect()
+    let Ok(verifier_key) = ctx.verifier_key(unsafe { ring_members(ring_slice) }) else {
+        return 2;
     };
-    let verifier_key = ctx.verifier_key(&pts);
     let commitment = verifier_key.commitment();
     unsafe {
         *out = Box::into_raw(Box::new(commitment));
@@ -363,7 +355,7 @@ pub extern "C" fn verifier_ring_vrf_verify(
 
 /// out is 32 bytes
 #[no_mangle]
-pub extern "C" fn verifier_ietf_vrf_verify(
+pub extern "C" fn verifier_thin_vrf_verify(
     public: *const Public,
     vrf_input_data: *const u8,
     vrf_input_len: usize,
@@ -390,7 +382,7 @@ pub extern "C" fn verifier_ietf_vrf_verify(
     let aux_data_slice = unsafe { std::slice::from_raw_parts(aux_data, aux_data_len) };
     let signature_slice = unsafe { std::slice::from_raw_parts(signature, signature_len) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
-    match ietf_vrf_verify(
+    match thin_vrf_verify(
         public,
         vrf_input_slice,
         aux_data_slice,
@@ -406,7 +398,7 @@ pub extern "C" fn verifier_ietf_vrf_verify(
 
 /// out is 32 bytes
 #[no_mangle]
-pub extern "C" fn get_ietf_signature_output(
+pub extern "C" fn get_thin_signature_output(
     input: *const u8,
     input_len: usize,
     out: *mut u8,
@@ -423,14 +415,14 @@ pub extern "C" fn get_ietf_signature_output(
     }
 
     let input_slice = unsafe { std::slice::from_raw_parts(input, input_len) };
-    let signature = match IetfVrfSignature::deserialize_compressed_unchecked(input_slice) {
-        Ok(signature) => Box::new(signature),
+    let signature = match ThinVrfSignature::deserialize_compressed_unchecked(input_slice) {
+        Ok(signature) => signature,
         Err(_) => return 4,
     };
 
     let output = signature.output;
 
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
-    out_slice.copy_from_slice(&output.hash()[..32]);
+    out_slice.copy_from_slice(&output.hash::<32>());
     0
 }

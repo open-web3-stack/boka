@@ -123,7 +123,7 @@ public final class Runtime {
             let ticket = tickets[Int(index)]
             let vrfInputData = SigningContext.safroleTicketInputData(entropy: state.entropyPool.t3, attempt: ticket.attempt)
             vrfOutput = try Result {
-                try blockAuthorKey.ietfVRFVerify(
+                try blockAuthorKey.thinVRFVerify(
                     vrfInputData: vrfInputData,
                     auxData: encodedHeader,
                     signature: block.header.seal,
@@ -144,7 +144,7 @@ public final class Runtime {
             let vrfInputData = SigningContext.fallbackSealInputData(entropy: state.entropyPool.t3)
             vrfOutput = try Result {
                 logger.trace("verifying ticket", metadata: ["key": "\(blockAuthorKey.data.toHexString())"])
-                return try blockAuthorKey.ietfVRFVerify(
+                return try blockAuthorKey.thinVRFVerify(
                     vrfInputData: vrfInputData,
                     auxData: encodedHeader,
                     signature: block.header.seal,
@@ -155,7 +155,7 @@ public final class Runtime {
         }
 
         _ = try Result {
-            try blockAuthorKey.ietfVRFVerify(vrfInputData: entropyVRFInputData, signature: block.header.entropySource)
+            try blockAuthorKey.thinVRFVerify(vrfInputData: entropyVRFInputData, signature: block.header.entropySource)
         }.mapError { _ in Error.invalidVrfSignature }.get()
     }
 
@@ -297,7 +297,7 @@ public final class Runtime {
         let safroleResult = try newState.updateSafrole(
             config: config,
             slot: block.header.timeslot,
-            entropy: Bandersnatch.getIetfSignatureOutput(signature: block.header.entropySource),
+            entropy: Bandersnatch.getThinSignatureOutput(signature: block.header.entropySource),
             offenders: newState.judgements.punishSet,
             extrinsics: block.extrinsic.tickets,
         )

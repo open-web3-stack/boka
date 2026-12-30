@@ -3,6 +3,19 @@ import Testing
 @testable import Utils
 
 @Suite struct BandersnatchTests {
+    @Test func thinSignAndVerify() throws {
+        let key = try Bandersnatch.SecretKey(from: Data32())
+        let input = Data([1, 2, 3])
+        let auxiliary = Data([4, 5])
+        let signature = try key.thinVRFSign(vrfInputData: input, auxData: auxiliary)
+        let expected = try key.getOutput(vrfInputData: input)
+        #expect(try key.publicKey.thinVRFVerify(vrfInputData: input, auxData: auxiliary, signature: signature) == expected)
+        #expect(try Bandersnatch.getThinSignatureOutput(signature: signature) == expected)
+        #expect(throws: Bandersnatch.Error.self) {
+            try key.publicKey.thinVRFVerify(vrfInputData: input, signature: signature)
+        }
+    }
+
     @Test func ringSignAndVerify() throws {
         var seed = Data(repeating: 0x12, count: 32)
         var keys = [Bandersnatch.SecretKey]()

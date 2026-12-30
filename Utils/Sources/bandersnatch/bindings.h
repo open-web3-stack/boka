@@ -51,7 +51,7 @@ intptr_t prover_ring_vrf_sign(const Secret *secret,
 /**
  * out is 96 bytes
  */
-intptr_t prover_ietf_vrf_sign(const Secret *secret,
+intptr_t prover_thin_vrf_sign(const Secret *secret,
                               const uint8_t *vrf_input_data,
                               uintptr_t vrf_input_len,
                               const uint8_t *aux_data,
@@ -94,7 +94,7 @@ intptr_t verifier_ring_vrf_verify(const RingProofParams *ctx,
 /**
  * out is 32 bytes
  */
-intptr_t verifier_ietf_vrf_verify(const Public *public_,
+intptr_t verifier_thin_vrf_verify(const Public *public_,
                                   const uint8_t *vrf_input_data,
                                   uintptr_t vrf_input_len,
                                   const uint8_t *aux_data,
@@ -107,7 +107,7 @@ intptr_t verifier_ietf_vrf_verify(const Public *public_,
 /**
  * out is 32 bytes
  */
-intptr_t get_ietf_signature_output(const uint8_t *input,
+intptr_t get_thin_signature_output(const uint8_t *input,
                                    uintptr_t input_len,
                                    uint8_t *out,
                                    uintptr_t out_len);
