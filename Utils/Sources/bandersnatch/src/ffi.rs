@@ -83,8 +83,7 @@ pub extern "C" fn public_new_from_secret(
     0
 }
 
-// public_new_from_data
-// TODO: if provided data is invalid (e.g. all zeros), return padding points instead
+// Ring construction substitutes the padding point for rejected public keys.
 #[no_mangle]
 pub extern "C" fn public_new_from_data(
     data: *const u8,
@@ -95,7 +94,7 @@ pub extern "C" fn public_new_from_data(
         return 1;
     }
     let data_slice = unsafe { std::slice::from_raw_parts(data, len) };
-    let public = match Public::deserialize_compressed_unchecked(data_slice) {
+    let public = match Public::deserialize_compressed(data_slice) {
         Ok(public) => Box::new(public),
         Err(_) => return 2,
     };

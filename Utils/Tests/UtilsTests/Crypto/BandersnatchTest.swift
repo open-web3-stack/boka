@@ -50,8 +50,13 @@ import Testing
         #expect(publicKey.data == secret.publicKey.data)
     }
 
-    @Test func publicKeyInitializationRejectsInvalidCompressedData() throws {
-        let invalid = try #require(Data32(Data(repeating: 0, count: 32)))
+    @Test(arguments: [
+        String(repeating: "00", count: 32),
+        // GP 0.8.1 fuzz case 1796667738_3068, slot 30, pending validator 11.
+        "24774c7b3b2d744c6b8930d9fb41ec317c431567fdebfdfbd65e81b8a98503b4",
+    ])
+    func publicKeyInitializationRejectsInvalidCompressedData(_ hex: String) throws {
+        let invalid = try #require(Data32(fromHexString: hex))
 
         do {
             _ = try Bandersnatch.PublicKey(data: invalid)
