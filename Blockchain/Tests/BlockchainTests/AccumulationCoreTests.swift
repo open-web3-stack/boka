@@ -69,6 +69,35 @@ struct AccumulationCoreTests {
     }
 
     @Test
+    func transferPartitionRespectsSupervisorCreationSlotAndOrder() async throws {
+        var accounts = State.dummy(config: config)
+        var supervisor = ServiceAccount.dummy(config: config).toDetails()
+        supervisor.supervisor = 1
+        supervisor.createdAt = 10
+        accounts.set(serviceAccount: 1, account: supervisor)
+        var junior = ServiceAccount.dummy(config: config).toDetails()
+        junior.supervisor = 1
+        junior.supervisorCreationSlot = 10
+        accounts.set(serviceAccount: 2, account: junior)
+
+        let transfers = [ServiceIndex(2), 1, 2].map {
+            DeferredTransfers(sender: 3, destination: $0, destinationSupervisor: false, amount: Balance(1), memo: Data128(), gasLimit: Gas(1))
+        }
+        let first = try await State.partitionTransfers(transfers, services: [], accounts: accounts)
+        #expect(first.ready.map(\.destination) == [2, 2])
+        #expect(first.queued.map(\.destination) == [1])
+        let second = try await State.partitionTransfers(transfers, services: [1], accounts: accounts)
+        #expect(second.ready.map(\.destination) == [1])
+        #expect(second.queued.map(\.destination) == [2, 2])
+
+        supervisor.createdAt = 11
+        accounts.set(serviceAccount: 1, account: supervisor)
+        let recreated = try await State.partitionTransfers(transfers, services: [1], accounts: accounts)
+        #expect(recreated.ready.map(\.destination) == [2, 1, 2])
+        #expect(recreated.queued.isEmpty)
+    }
+
+    @Test
     func footprintOverflowDoesNotMutateAccount() {
         var account = ServiceAccount.dummy(config: config).toDetails()
         account.totalByteLength = .max
@@ -223,7 +252,7 @@ struct AccumulationCoreTests {
     }
 
     @Test
-    func accountChangesApplyRemovesLastAndSkipsEarlierUpdatesForRemovedService() async throws {
+    func accountChangesApplyRemovesEarlierUpdatesForEjectedService() async throws {
         var state = State.dummy(config: config)
         state.set(serviceAccount: 32, account: ServiceAccount.dummy(config: config).toDetails())
         let accounts = ServiceAccountsMutRef(state)
