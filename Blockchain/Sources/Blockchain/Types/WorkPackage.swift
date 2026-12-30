@@ -97,19 +97,16 @@ extension WorkPackage {
         guard let authorizationCode = try await authorizationCode(serviceAccounts: serviceAccounts) else {
             return nil
         }
-        return Blake2b256.hash(authorizationCode, configurationBlob)
+        return try Blake2b256.hash(CodeAndMeta(data: authorizationCode).codeBlob, configurationBlob)
     }
 
     /// c: the authorization code
     public func authorizationCode(serviceAccounts: some ServiceAccounts) async throws -> Data? {
-        guard let preimage = try await serviceAccounts.historicalLookup(
+        try await serviceAccounts.historicalLookup(
             serviceAccount: authorizationServiceIndex,
             timeslot: context.lookupAnchor.timeslot,
             preimageHash: authorizationCodeHash,
-        ) else {
-            return nil
-        }
-        return try CodeAndMeta(data: preimage).codeBlob
+        )
     }
 }
 

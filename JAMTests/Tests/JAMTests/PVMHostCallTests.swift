@@ -10,7 +10,7 @@ private let logger = Logger(label: "PVMHostCallTests")
 /// Host call tests for the interpreter execution path.
 struct PVMHostCallTests {
     private let sumToNWithHostCall = Data([
-        0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 48, 0, 0, 0, 0, 0, 40, 128, 119, 0,
+        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 48, 0, 0, 0, 0, 0, 40, 128, 119, 0,
         51, 8, 0, 100, 121, 40, 3, 0, 200, 137, 8, 149, 153, 255, 86, 9, 250,
         61, 8, 0, 0, 2, 0, 51, 8, 4, 51, 7, 0, 0, 2, 0, 10, 1, 1, 50, 0, 73,
         77, 18, 36, 104,

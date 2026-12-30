@@ -37,9 +37,7 @@ public func accumulate(
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
-    let codeBlob = try CodeAndMeta(data: preimage).codeBlob
-
-    if codeBlob.count > config.value.maxServiceCodeSize {
+    if preimage.count > config.value.maxServiceCodeSize {
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
@@ -67,12 +65,12 @@ public func accumulate(
     let ctx = AccumulateContext(context: contextContent, config: config, timeslot: timeslot, inputs: arguments)
     let argumentData = try JamEncoder.encode(UInt(timeslot), UInt(serviceIndex), UInt(arguments.count))
 
-    logger.debug("=== Service \(serviceIndex): about to invokePVM with codeBlob size: \(codeBlob.count), gas: \(gas) ===")
+    logger.debug("=== Service \(serviceIndex): about to invokePVM with codeBlob size: \(preimage.count), gas: \(gas) ===")
 
     let (exitReason, gas, output) = await invokePVM(
         config: config,
         executionMode: state.executionMode,
-        blob: codeBlob,
+        blob: preimage,
         pc: 5,
         gas: gas,
         argumentData: argumentData,

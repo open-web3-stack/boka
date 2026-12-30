@@ -90,11 +90,12 @@ struct WorkPackageReportTests {
             configurationBlob: configurationBlob,
             workItemCount: 1,
         )
-        let accounts = try StubServiceAccounts(preimages: [
-            .init(serviceAccount: 42, timeslot: 33, hash: codeHash): encodeCodeAndMeta(codeBlob: codeBlob),
+        let preimage = try encodeCodeAndMeta(codeBlob: codeBlob)
+        let accounts = StubServiceAccounts(preimages: [
+            .init(serviceAccount: 42, timeslot: 33, hash: codeHash): preimage,
         ])
 
-        #expect(try await package.authorizationCode(serviceAccounts: accounts) == codeBlob)
+        #expect(try await package.authorizationCode(serviceAccounts: accounts) == preimage)
         #expect(try await package.authorizer(serviceAccounts: accounts) == Blake2b256.hash(codeBlob, configurationBlob))
 
         let emptyAccounts = StubServiceAccounts()
