@@ -57,7 +57,6 @@ struct CodecTests {
         if value is ExtrinsicAvailability {
             return json["assurances"]!.array!.map { item in
                 [
-                    "anchor": item["parentHash"]!,
                     "bitfield": item["assurance"]!["bytes"]!,
                     "signature": item["signature"]!,
                     "validator_index": item["validatorIndex"]!,

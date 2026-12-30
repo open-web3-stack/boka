@@ -3,7 +3,6 @@ import Utils
 public enum AssurancesError: Error {
     case invalidAssuranceSignature
     case assuranceForEmptyCore
-    case invalidAssuranceParentHash
 }
 
 public protocol Assurances {
@@ -23,12 +22,7 @@ extension Assurances {
         parentHash: Data32,
     ) throws {
         for assurance in extrinsics.assurances {
-            guard assurance.parentHash == parentHash else {
-                throw AssurancesError.invalidAssuranceParentHash
-            }
-
-            let hash = Blake2b256.hash(assurance.parentHash, assurance.assurance)
-            let payload = SigningContext.available + hash.data
+            let payload = assurance.signingPayload(parentHash: parentHash)
             let validatorKey = try currentValidators.at(Int(assurance.validatorIndex))
             let pubkey = try Ed25519.PublicKey(from: validatorKey.ed25519)
             guard pubkey.verify(signature: assurance.signature, message: payload) else {

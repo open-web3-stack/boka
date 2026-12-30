@@ -23,7 +23,7 @@ struct AssurancesRuntimeTests {
         for count in [0, requiredAssurances - 1, requiredAssurances] {
             let assurances = (0 ..< count).map {
                 ExtrinsicAvailability.AssuranceItem(
-                    parentHash: data32(1), assurance: bitfield,
+                    assurance: bitfield,
                     validatorIndex: ValidatorIndex($0), signature: data64(2),
                 )
             }
@@ -132,7 +132,6 @@ struct AssurancesRuntimeTests {
         var bitfield = ConfigSizeBitString<ProtocolConfig.TotalNumberOfCores>(config: config)
         try bitfield.set(coreIndex, to: true)
         return ExtrinsicAvailability.AssuranceItem(
-            parentHash: data32(1),
             assurance: bitfield,
             validatorIndex: validatorIndex,
             signature: data64(2),
