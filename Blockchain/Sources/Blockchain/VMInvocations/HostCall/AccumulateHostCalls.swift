@@ -11,7 +11,7 @@ private let logger = Logger(label: "HostCalls.Accumulate")
 /// Set privileged services details
 public class Bless: HostCall {
     public static var identifier: UInt8 {
-        15
+        16
     }
 
     public let x: AccumulateResultContext
@@ -20,55 +20,97 @@ public class Bless: HostCall {
         self.x = x
     }
 
-    public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 13)
-
-        var assigners: ConfigFixedSizeArray<ServiceIndex, ProtocolConfig.TotalNumberOfCores>?
-        if state.isMemoryReadable(address: regs[1], length: 4 * config.value.totalNumberOfCores) {
-            assigners = try JamDecoder.decode(
-                ConfigFixedSizeArray<ServiceIndex, ProtocolConfig.TotalNumberOfCores>.self,
-                from: state.readMemory(address: regs[1], length: 4 * config.value.totalNumberOfCores),
-                withConfig: config,
-            )
+    public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
+        func readRole(_ register: UInt8, current: ServiceIndex) -> UInt64 {
+            let value: UInt64 = state.readRegister(Registers.Index(raw: register))
+            return value == UInt64.max ? UInt64(current) : value
         }
 
-        var alwaysAcc: [ServiceIndex: Gas]?
-        let length = 12 * Int(regs[5])
-        if state.isMemoryReadable(address: regs[4], length: length) {
-            alwaysAcc = [:]
-            let data = try state.readMemory(address: regs[4], length: length)
-            for i in stride(from: 0, to: length, by: 12) {
-                let serviceIndex = ServiceIndex(data[i ..< i + 4].decode(UInt32.self))
-                let gas = Gas(data[i + 4 ..< i + 12].decode(UInt64.self))
-                alwaysAcc![serviceIndex] = gas
+        let newManager = readRole(7, current: x.state.manager)
+        let assignersAddr: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let newDesignator = readRole(9, current: x.state.designator)
+        let newRegistrar = readRole(10, current: x.state.registrar)
+        let alwaysAccAddr: UInt64 = state.readRegister(Registers.Index(raw: 11))
+        let count: UInt64 = state.readRegister(Registers.Index(raw: 12))
+
+        var assigners = x.state.assigners
+        var canChangeAssigners = true
+        if assignersAddr != UInt64.max {
+            let data = try state.hostData(address: assignersAddr, length: 4 * UInt64(assigners.count))
+            for core in assigners.indices {
+                let offset = 4 * core
+                let assigner = data[relative: offset ..< offset + 4].decode(ServiceIndex.self)
+                if assigner == ServiceIndex.max || assigner == assigners[core] {
+                    continue
+                }
+                if x.serviceIndex != assigners[core] {
+                    canChangeAssigners = false
+                }
+                assigners[core] = assigner
             }
         }
 
-        if alwaysAcc == nil || assigners == nil {
-            throw VMInvocationsError.panic
-        } else if ![regs[0], regs[2], regs[3]].allSatisfy({ $0 >= 0 && $0 <= UInt32.max }) {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.WHO.rawValue)
-        } else {
-            logger.debug("manager: \(regs[0])")
-            logger.debug("assigners: \(String(describing: assigners))")
-            logger.debug("designator: \(regs[2])")
-            logger.debug("registrar: \(regs[3])")
-            logger.debug("alwaysAcc: \(String(describing: alwaysAcc))")
-
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-            x.state.manager = ServiceIndex(regs[0])
-            x.state.assigners = assigners!
-            x.state.designator = ServiceIndex(regs[2])
-            x.state.registrar = ServiceIndex(regs[3])
-            x.state.alwaysAcc = alwaysAcc!
+        guard let alwaysAcc = try readAlwaysAcc(state: state, address: alwaysAccAddr, count: count) else {
+            state.hostResult(.HUH)
+            return
         }
+
+        // Only the manager can change roles held by other services.
+        if x.serviceIndex != x.state.manager {
+            guard newManager == x.state.manager,
+                  canChangeAssigners,
+                  newDesignator == x.state.designator || x.serviceIndex == x.state.designator,
+                  newRegistrar == x.state.registrar || x.serviceIndex == x.state.registrar,
+                  alwaysAcc == x.state.alwaysAcc
+            else {
+                state.hostResult(.HUH)
+                return
+            }
+        }
+
+        guard let manager = ServiceIndex(exactly: newManager),
+              let designator = ServiceIndex(exactly: newDesignator),
+              let registrar = ServiceIndex(exactly: newRegistrar)
+        else {
+            state.hostResult(.WHO)
+            return
+        }
+
+        x.state.manager = manager
+        x.state.assigners = assigners
+        x.state.designator = designator
+        x.state.registrar = registrar
+        x.state.alwaysAcc = alwaysAcc
+        state.hostResult(.OK)
+    }
+
+    private func readAlwaysAcc(state: VMState, address: UInt64, count: UInt64) throws -> [ServiceIndex: Gas]? {
+        if address == UInt64.max {
+            return x.state.alwaysAcc
+        }
+
+        // Each entry contains a 4-byte service index and an 8-byte gas limit.
+        let (length, overflow) = count.multipliedReportingOverflow(by: 12)
+        guard !overflow else {
+            throw VMInvocationsError.panic
+        }
+        let data = try state.hostData(address: address, length: length)
+        var alwaysAcc: [ServiceIndex: Gas] = [:]
+        for i in stride(from: data.startIndex, to: data.endIndex, by: 12) {
+            let serviceIndex = data[i ..< i + 4].decode(ServiceIndex.self)
+            guard alwaysAcc[serviceIndex] == nil else {
+                return nil
+            }
+            alwaysAcc[serviceIndex] = Gas(data[i + 4 ..< i + 12].decode(UInt64.self))
+        }
+        return alwaysAcc
     }
 }
 
 /// Assign the authorization queue for a core
 public class Assign: HostCall {
     public static var identifier: UInt8 {
-        16
+        17
     }
 
     public let x: AccumulateResultContext
@@ -115,7 +157,7 @@ public class Assign: HostCall {
 /// Designate the new validator queue
 public class Designate: HostCall {
     public static var identifier: UInt8 {
-        17
+        18
     }
 
     public let x: AccumulateResultContext
@@ -158,7 +200,7 @@ public class Designate: HostCall {
 /// Save a checkpoint
 public class Checkpoint: HostCall {
     public static var identifier: UInt8 {
-        18
+        19
     }
 
     public let x: AccumulateResultContext
@@ -181,10 +223,32 @@ public class Checkpoint: HostCall {
     }
 }
 
+/// Balance selection for new and transfer
+private struct TransferMode {
+    let fromSupervisorBalance: Bool
+    let toSupervisorBalance: Bool
+
+    init?(_ value: UInt64) {
+        guard value <= 3 else {
+            return nil
+        }
+        fromSupervisorBalance = value & 1 != 0
+        toSupervisorBalance = value & 2 != 0
+    }
+
+    func credit(_ amount: Balance, to account: inout ServiceAccountDetails) {
+        if toSupervisorBalance {
+            account.supervisorBalance += amount
+        } else {
+            account.balance += amount
+        }
+    }
+}
+
 /// Create a new service account
 public class New: HostCall {
     public static var identifier: UInt8 {
-        19
+        20
     }
 
     public let x: AccumulateResultContext
@@ -196,86 +260,96 @@ public class New: HostCall {
     }
 
     public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 13)
+        let source = state.selectedService(7, caller: x.serviceIndex)
+        let requestedIndex: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let mode = TransferMode(state.readRegister(Registers.Index(raw: 9)))
+        let address: UInt64 = state.readRegister(Registers.Index(raw: 10))
 
-        let codeHash: Data32? = try? Data32(state.readMemory(address: regs[0], length: 32))
-        logger.debug("codeHash: \(codeHash?.description ?? "nil")")
-        logger.debug("new service index: \(x.nextAccountIndex)")
-
-        let minItemGas = Gas(regs[2])
-        let minDeferredTransferGas = Gas(regs[3])
-        let gratisStorage = Balance(regs[4])
-
-        var newAccount: ServiceAccount?
-        if let codeHash {
-            newAccount = ServiceAccount(
-                version: 0,
-                storage: [:],
-                preimages: [:],
-                lookup: [HashAndLength(hash: codeHash, length: UInt32(truncatingIfNeeded: regs[1])): []],
-                codeHash: codeHash,
-                balance: Balance(0),
-                minItemGas: minItemGas,
-                minDeferredTransferGas: minDeferredTransferGas,
-                gratisStorage: gratisStorage,
-                createdAt: timeslot,
-                lastAccAt: 0,
-                parentService: x.serviceIndex,
-            )
-            newAccount!.balance = newAccount!.thresholdBalance(config: config)
+        let data = try state.hostData(address: address, length: 60)
+        let codeLength = data[relative: 32 ..< 36].decode(UInt32.self)
+        guard codeLength < UInt32.max - 1 else {
+            state.hostResult(.HUH)
+            return
         }
 
-        func updateAccounts(newAccountIndex: ServiceIndex) async throws {
-            guard let newAccount, var account = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex) else {
-                throw VMInvocationsError.panic
-            }
-
-            account.balance -= newAccount.thresholdBalance(config: config)
-
-            // update accumulating account details
-            x.state.accounts.set(serviceAccount: x.serviceIndex, account: account)
-
-            // add the new account
-            try await x.state.accounts.addNew(serviceAccount: newAccountIndex, account: newAccount)
+        let accounts = x.state.accounts
+        guard let source, var payer = try await accounts.value.get(serviceAccount: source) else {
+            state.hostResult(.WHO)
+            return
         }
 
-        if codeHash == nil {
+        let gratisStorage = Balance(data[relative: 52 ..< 60].decode(UInt64.self))
+        guard let mode,
+              gratisStorage == Balance(0) || x.serviceIndex == x.state.manager,
+              try await payer.permits(x.serviceIndex, for: source, in: accounts.value, supervisorOnly: mode.fromSupervisorBalance)
+        else {
+            state.hostResult(.HUH)
+            return
+        }
+
+        let creator = source == x.serviceIndex ? payer : try await accounts.value.get(serviceAccount: x.serviceIndex)
+        guard let creator, let codeHash = Data32(data.prefix(32)) else {
             throw VMInvocationsError.panic
-        } else if regs[4] != 0, x.serviceIndex != x.state.manager {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-        } else if let newAccount,
-                  let account = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex),
-                  account.balance - newAccount.thresholdBalance(config: config) < account.thresholdBalance(config: config)
-        {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.CASH.rawValue)
-        } else if x.serviceIndex == x.state.registrar, regs[5] < config.value.minPublicServiceIndex {
-            if try await x.state.accounts.value.get(serviceAccount: ServiceIndex(truncatingIfNeeded: regs[5])) != nil {
-                state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.FULL.rawValue)
-            } else {
-                try await updateAccounts(newAccountIndex: ServiceIndex(truncatingIfNeeded: regs[5]))
-                state.writeRegister(Registers.Index(raw: 7), regs[5])
-            }
-        } else {
-            try await updateAccounts(newAccountIndex: x.nextAccountIndex)
-            state.writeRegister(Registers.Index(raw: 7), x.nextAccountIndex)
+        }
 
-            // update nextAccountIndex
-            let S = UInt32(config.value.minPublicServiceIndex)
-            let left = x.nextAccountIndex - S + 42
-            let right = UInt32.max - S - 255
+        var newAccount = ServiceAccount(
+            version: 0,
+            storage: [:],
+            preimages: [:],
+            lookup: [HashAndLength(hash: codeHash, length: codeLength): []],
+            codeHash: codeHash,
+            supervisor: x.serviceIndex,
+            supervisorCreationSlot: creator.createdAt,
+            balance: Balance(0),
+            supervisorBalance: Balance(0),
+            minItemGas: Gas(data[relative: 36 ..< 44].decode(UInt64.self)),
+            minDeferredTransferGas: Gas(data[relative: 44 ..< 52].decode(UInt64.self)),
+            gratisStorage: gratisStorage,
+            createdAt: timeslot,
+            lastAccAt: 0,
+            parentService: x.serviceIndex,
+        )
+
+        let deposit = newAccount.thresholdBalance(config: config)
+        guard payer.debit(deposit, protected: mode.fromSupervisorBalance),
+              payer.totalBalance >= payer.thresholdBalance(config: config)
+        else {
+            state.hostResult(.CASH)
+            return
+        }
+        if mode.toSupervisorBalance {
+            newAccount.supervisorBalance = deposit
+        } else {
+            newAccount.balance = deposit
+        }
+
+        let reserved = x.serviceIndex == x.state.registrar && requestedIndex < config.value.minPublicServiceIndex
+        let index = reserved ? ServiceIndex(requestedIndex) : x.nextAccountIndex
+        if reserved, try await accounts.value.get(serviceAccount: index) != nil {
+            state.hostResult(.FULL)
+            return
+        }
+
+        accounts.set(serviceAccount: source, account: payer)
+        try await accounts.addNew(serviceAccount: index, account: newAccount)
+        state.writeRegister(Registers.Index(raw: 7), index)
+
+        if !reserved {
+            let start = UInt32(config.value.minPublicServiceIndex)
+            let publicIndexCount = UInt32.max - start - 255
             x.nextAccountIndex = try await AccumulateContext.check(
-                i: S + (left % right),
-                accounts: x.state.accounts.toRef(),
+                i: start + (index - start + 42) % publicIndexCount,
+                accounts: accounts.toRef(),
                 config: config,
             )
         }
     }
 }
 
-/// Upgrade a service account
-public class Upgrade: HostCall {
+/// Change the supervisor of a service account
+public class Supervisor: HostCall {
     public static var identifier: UInt8 {
-        20
+        29
     }
 
     public let x: AccumulateResultContext
@@ -285,26 +359,32 @@ public class Upgrade: HostCall {
     }
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 10)
+        let index = state.selectedService(7, caller: x.serviceIndex)
+        let supervisor = state.selectedService(8, caller: x.serviceIndex)
 
-        let codeHash: Data32? = try? Data32(state.readMemory(address: regs[0], length: 32))
-
-        logger.debug("new codeHash: \(codeHash?.description ?? "nil")")
-
-        if let codeHash, var acc = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex) {
-            acc.codeHash = codeHash
-            acc.minItemGas = Gas(regs[1])
-            acc.minDeferredTransferGas = Gas(regs[2])
-            x.state.accounts.set(serviceAccount: x.serviceIndex, account: acc)
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-        } else {
-            throw VMInvocationsError.panic
+        let accounts = x.state.accounts
+        guard let index, let supervisor,
+              var account = try await accounts.value.get(serviceAccount: index),
+              let newSupervisor = try await accounts.value.get(serviceAccount: supervisor)
+        else {
+            state.hostResult(.WHO)
+            return
         }
+
+        guard try await account.effectiveSupervisor(of: index, in: accounts.value) == x.serviceIndex else {
+            state.hostResult(.HUH)
+            return
+        }
+
+        account.supervisor = supervisor
+        account.supervisorCreationSlot = newSupervisor.createdAt
+        accounts.set(serviceAccount: index, account: account)
+        state.hostResult(.OK)
     }
 }
 
-/// Make a transfer
-public class Transfer: HostCall {
+/// Upgrade a service account
+public class Upgrade: HostCall {
     public static var identifier: UInt8 {
         21
     }
@@ -315,77 +395,140 @@ public class Transfer: HostCall {
         self.x = x
     }
 
-    /// g = 575 + t, where t = gasLimit when OK, 0 otherwise
-    /// We override call() to implement conditional gas charging
-    public func call(config: ProtocolConfigRef, state: VMState) async -> ExecOutcome {
-        logger.debug("===== host call: \(Self.self) =====")
+    public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
+        let index = state.selectedService(7, caller: x.serviceIndex)
+        let address: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let minItemGas: UInt64 = state.readRegister(Registers.Index(raw: 9))
+        let minDeferredTransferGas: UInt64 = state.readRegister(Registers.Index(raw: 10))
 
-        state.consumeGas(gasCost(state: state))
-
-        guard state.getGas() >= GasInt(0) else {
-            logger.debug("not enough gas")
-            return .exit(.outOfGas)
+        let codeHash = try state.hostData(address: address, length: 32)
+        let accounts = x.state.accounts
+        guard let index, var account = try await accounts.value.get(serviceAccount: index) else {
+            state.hostResult(.WHO)
+            return
         }
 
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 11)
-        let amount = Balance(regs[1])
-        let gasLimit = Gas(regs[2])
-        let memo = try? state.readMemory(address: regs[3], length: config.value.transferMemoSize)
-        let dest = UInt32(truncatingIfNeeded: regs[0])
-
-        let srcAccount = try? await x.state.accounts.value.get(serviceAccount: x.serviceIndex)
-        let destAccount = try? await x.state.accounts.value.get(serviceAccount: dest)
-
-        logger.debug("src: \(x.serviceIndex), dest: \(dest), amount: \(amount), gasLimit: \(gasLimit)")
-        logger.debug("dest is found: \(destAccount != nil)")
-
-        let (resultCode, additionalGas): (UInt64, Gas)
-
-        if memo == nil {
-            return .exit(.panic(.trap))
-        } else if destAccount == nil {
-            (resultCode, additionalGas) = (HostCallResultCode.WHO.rawValue, Gas(0))
-        } else if gasLimit < destAccount!.minDeferredTransferGas {
-            (resultCode, additionalGas) = (HostCallResultCode.LOW.rawValue, Gas(0))
-        } else if let srcAccount, srcAccount.balance - amount < srcAccount.thresholdBalance(config: config) {
-            (resultCode, additionalGas) = (HostCallResultCode.CASH.rawValue, Gas(0))
+        if try await account.permits(x.serviceIndex, for: index, in: accounts.value) {
+            account.codeHash = Data32(codeHash)!
+            account.minItemGas = Gas(minItemGas)
+            account.minDeferredTransferGas = Gas(minDeferredTransferGas)
+            accounts.set(serviceAccount: index, account: account)
+            state.hostResult(.OK)
         } else {
-            (resultCode, additionalGas) = (HostCallResultCode.OK.rawValue, gasLimit)
+            state.hostResult(.HUH)
         }
+    }
+}
 
-        state.consumeGas(additionalGas)
-        logger.debug("consumed additional \(additionalGas) gas, \(state.getGas()) left")
-
-        guard state.getGas() >= GasInt(0) else {
-            logger.debug("not enough gas for additional charge")
-            return .exit(.outOfGas)
-        }
-
-        state.writeRegister(Registers.Index(raw: 7), resultCode)
-        if resultCode == HostCallResultCode.OK.rawValue, var srcAccount {
-            x.transfers.append(DeferredTransfers(
-                sender: x.serviceIndex,
-                destination: dest,
-                amount: amount,
-                memo: Data128(memo!)!,
-                gasLimit: gasLimit,
-            ))
-            srcAccount.balance -= amount
-            x.state.accounts.set(serviceAccount: x.serviceIndex, account: srcAccount)
-        }
-
-        return .continued
+/// Make a transfer
+public class Transfer: HostCall {
+    public static var identifier: UInt8 {
+        22
     }
 
-    public func _callImpl(config _: ProtocolConfigRef, state _: VMState) async throws {
-        // Not used - we override call() instead
+    public let x: AccumulateResultContext
+
+    public init(x: AccumulateResultContext) {
+        self.x = x
+    }
+
+    /// A deferred transfer can run out of gas after the initial charge.
+    public func call(config: ProtocolConfigRef, state: VMState) async -> ExecOutcome {
+        state.consumeGas(gasCost(state: state))
+        guard state.getGas() >= GasInt(0) else {
+            return .exit(.outOfGas)
+        }
+
+        do {
+            try await _callImpl(config: config, state: state)
+            return state.getGas() < GasInt(0) ? .exit(.outOfGas) : .continued
+        } catch {
+            return .exit(.panic(.trap))
+        }
+    }
+
+    public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
+        let source = state.selectedService(7, caller: x.serviceIndex)
+        let destination = state.selectedService(8, caller: x.serviceIndex)
+        let mode = TransferMode(state.readRegister(Registers.Index(raw: 9)))
+        let amount = Balance(state.readRegister(Registers.Index(raw: 10)) as UInt64)
+        let gasLimit = Gas(state.readRegister(Registers.Index(raw: 11)) as UInt64)
+        let memoAddr: UInt64 = state.readRegister(Registers.Index(raw: 12))
+
+        // A zero memo address requests an immediate transfer.
+        var memo: Data?
+        if memoAddr != 0 {
+            memo = try state.hostData(address: memoAddr, length: UInt64(config.value.transferMemoSize))
+        }
+
+        let accounts = x.state.accounts
+        guard let source, let destination,
+              var sender = try await accounts.value.get(serviceAccount: source),
+              var recipient = source == destination ? sender : try await accounts.value.get(serviceAccount: destination)
+        else {
+            state.hostResult(.WHO)
+            return
+        }
+        guard let mode,
+              try await sender.permits(x.serviceIndex, for: source, in: accounts.value, supervisorOnly: mode.fromSupervisorBalance)
+        else {
+            state.hostResult(.HUH)
+            return
+        }
+
+        if memo == nil {
+            guard source != destination || mode.fromSupervisorBalance != mode.toSupervisorBalance,
+                  try await recipient.permits(x.serviceIndex, for: destination, in: accounts.value)
+            else {
+                state.hostResult(.HUH)
+                return
+            }
+        } else if gasLimit < recipient.minDeferredTransferGas {
+            state.hostResult(.LOW)
+            return
+        }
+
+        guard sender.debit(amount, protected: mode.fromSupervisorBalance) else {
+            state.hostResult(.CASH)
+            return
+        }
+
+        // Credit a self-transfer before checking the sender's storage deposit.
+        if memo == nil, source == destination {
+            mode.credit(amount, to: &sender)
+        }
+        guard sender.totalBalance >= sender.thresholdBalance(config: config) else {
+            state.hostResult(.CASH)
+            return
+        }
+
+        if let memo {
+            state.consumeGas(gasLimit)
+            guard state.getGas() >= GasInt(0) else {
+                return
+            }
+
+            x.transfers.append(DeferredTransfers(
+                sender: source,
+                destination: destination,
+                destinationSupervisor: mode.toSupervisorBalance,
+                amount: amount,
+                memo: Data128(memo)!,
+                gasLimit: gasLimit,
+            ))
+        } else if source != destination {
+            mode.credit(amount, to: &recipient)
+            accounts.set(serviceAccount: destination, account: recipient)
+        }
+        accounts.set(serviceAccount: source, account: sender)
+        state.hostResult(.OK)
     }
 }
 
 /// Eject (remove) a service account
 public class Eject: HostCall {
     public static var identifier: UInt8 {
-        22
+        23
     }
 
     public let x: AccumulateResultContext
@@ -396,55 +539,67 @@ public class Eject: HostCall {
         self.timeslot = timeslot
     }
 
-    public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let (reg7, reg8): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-        let ejectIndex = ServiceIndex(truncatingIfNeeded: reg7)
-        let preimageHash = try? state.readMemory(address: reg8, length: 32)
-        let ejectAccount: ServiceAccountDetails? = if ejectIndex == x.serviceIndex {
-            nil
-        } else {
-            try await x.state.accounts.value.get(serviceAccount: ejectIndex)
-        }
-        let minHoldPeriod = TimeslotIndex(config.value.preimagePurgePeriod)
+    public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
+        let reg7: UInt64 = state.readRegister(Registers.Index(raw: 7))
+        let accounts = x.state.accounts
 
-        if preimageHash == nil {
-            throw VMInvocationsError.panic
-        } else if ejectAccount == nil || ejectAccount?.codeHash.data != Data(x.serviceIndex.encode(method: .fixedWidth(32))) {
-            logger.debug("Eject WHO: ejectAccount is nil or codeHash mismatch")
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.WHO.rawValue)
+        guard let index = ServiceIndex(exactly: reg7), let account = try await accounts.value.get(serviceAccount: index) else {
+            state.hostResult(.WHO)
             return
         }
 
-        let lookupHistory = try await x.state.accounts.value.get(
-            serviceAccount: ejectIndex,
-            preimageHash: Data32(preimageHash!)!,
-            length: max(81, UInt32(ejectAccount!.totalByteLength)) - 81,
-        )
-
-        let minHoldSlot = max(0, Int(timeslot) - Int(minHoldPeriod))
-
-        if ejectAccount!.itemsCount != 2 || lookupHistory == nil {
-            logger.debug("Eject HUH: itemsCount != 2 or lookupHistory is nil")
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-        } else if lookupHistory!.count == 2, lookupHistory![1] < minHoldSlot {
-            // accumulating service definitely exist
-            var destAccount = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex)!
-            destAccount.balance += ejectAccount!.balance
-            try await x.state.accounts.remove(serviceAccount: ejectIndex)
-            x.state.accounts.set(serviceAccount: x.serviceIndex, account: destAccount)
-            logger.debug("Eject OK: successfully ejected service account")
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-        } else {
-            logger.debug("Eject HUH: lookupHistory conditions not met")
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
+        guard index != x.serviceIndex,
+              account.itemsCount == 0,
+              account.createdAt != timeslot,
+              account.supervisor == x.serviceIndex,
+              var supervisor = try await accounts.value.get(serviceAccount: x.serviceIndex),
+              account.supervisorCreationSlot == supervisor.createdAt
+        else {
+            state.hostResult(.HUH)
+            return
         }
+
+        supervisor.balance += account.totalBalance
+        try await accounts.remove(serviceAccount: index)
+        accounts.set(serviceAccount: x.serviceIndex, account: supervisor)
+        state.hostResult(.OK)
+    }
+}
+
+extension AccumulateResultContext {
+    fileprivate func preimageRequest(state vm: VMState) async throws -> (
+        index: ServiceIndex,
+        account: ServiceAccountDetails,
+        hash: Data32,
+        length: UInt32,
+    )? {
+        let (address, length): (UInt64, UInt64) = vm.readRegister(Registers.Index(raw: 8), Registers.Index(raw: 9))
+
+        // Check the length before reading the hash, even when the address is invalid.
+        guard length < UInt32.max - 1 else {
+            vm.hostResult(.HUH)
+            return nil
+        }
+        let data = try vm.hostData(address: address, length: 32)
+        guard let hash = Data32(data) else {
+            throw VMInvocationsError.panic
+        }
+
+        guard let index = vm.selectedService(7, caller: serviceIndex),
+              let account = try await state.accounts.value.get(serviceAccount: index)
+        else {
+            vm.hostResult(.WHO)
+            return nil
+        }
+
+        return (index, account, hash, UInt32(length))
     }
 }
 
 /// Query preimage lookup history
 public class Query: HostCall {
     public static var identifier: UInt8 {
-        23
+        24
     }
 
     public let x: AccumulateResultContext
@@ -454,20 +609,14 @@ public class Query: HostCall {
     }
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
-        let (startAddr, rawLength): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-        guard let length = UInt32(exactly: rawLength) else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
+        guard let request = try await x.preimageRequest(state: state) else {
             return
-        }
-        let preimageHash = try? state.readMemory(address: startAddr, length: 32)
-        guard let preimageHash else {
-            throw VMInvocationsError.panic
         }
 
         let lookupHistory = try await x.state.accounts.value.get(
-            serviceAccount: x.serviceIndex,
-            preimageHash: Data32(preimageHash)!,
-            length: length,
+            serviceAccount: request.index,
+            preimageHash: request.hash,
+            length: request.length,
         )
         guard let lookupHistory else {
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.NONE.rawValue)
@@ -494,86 +643,6 @@ public class Query: HostCall {
 /// Solicit data to be made available in-core (through preimage lookups)
 public class Solicit: HostCall {
     public static var identifier: UInt8 {
-        24
-    }
-
-    public let x: AccumulateResultContext
-    public let timeslot: TimeslotIndex
-
-    public init(x: AccumulateResultContext, timeslot: TimeslotIndex) {
-        self.x = x
-        self.timeslot = timeslot
-    }
-
-    public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let (startAddr, rawLength): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-        guard let length = UInt32(exactly: rawLength) else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-            return
-        }
-        let hashData = try? state.readMemory(address: startAddr, length: 32)
-        let hash = Data32(hashData ?? Data())
-
-        logger.debug("hash: \(hash?.description ?? "nil"), length: \(length)")
-
-        guard let hash else {
-            throw VMInvocationsError.panic
-        }
-
-        let lookupHistory = try await x.state.accounts.value.get(
-            serviceAccount: x.serviceIndex,
-            preimageHash: hash,
-            length: length,
-        )
-        logger.debug("previous lookup history: \(String(describing: lookupHistory))")
-
-        let notRequestedYet = lookupHistory == nil
-        let isPreviouslyAvailable = lookupHistory?.count == 2
-        let canSolicit = notRequestedYet || isPreviouslyAvailable
-
-        if !canSolicit {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-            return
-        }
-
-        var acc = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex)
-
-        if var tempAcc = acc {
-            // update footprints for threshold balance check
-            let oldValue = try await x.state.accounts.value.get(serviceAccount: x.serviceIndex, preimageHash: hash, length: length)
-            if notRequestedYet {
-                tempAcc.updateFootprintPreimage(oldValue: oldValue, newValue: [], length: length)
-            } else if isPreviouslyAvailable, var lookupHistory {
-                try lookupHistory.append(timeslot)
-                tempAcc.updateFootprintPreimage(oldValue: oldValue, newValue: lookupHistory, length: length)
-            }
-            acc = tempAcc
-        }
-
-        if let acc, acc.balance < acc.thresholdBalance(config: config) {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.FULL.rawValue)
-        } else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-            if notRequestedYet {
-                logger.debug("solicit new preimage")
-                try await x.state.accounts.set(serviceAccount: x.serviceIndex, preimageHash: hash, length: length, value: [])
-            } else if isPreviouslyAvailable, var lookupHistory {
-                logger.debug("solicit existing preimage")
-                try lookupHistory.append(timeslot)
-                try await x.state.accounts.set(
-                    serviceAccount: x.serviceIndex,
-                    preimageHash: hash,
-                    length: length,
-                    value: lookupHistory,
-                )
-            }
-        }
-    }
-}
-
-/// Cancel, mark unavailable, or expunge a preimage lookup
-public class Forget: HostCall {
-    public static var identifier: UInt8 {
         25
     }
 
@@ -586,64 +655,95 @@ public class Forget: HostCall {
     }
 
     public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
-        let (startAddr, rawLength): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
-        guard let length = UInt32(exactly: rawLength) else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
+        guard let (index, account, hash, length) = try await x.preimageRequest(state: state) else {
             return
         }
-        let hashData = try? state.readMemory(address: startAddr, length: 32)
-        let hash = Data32(hashData ?? Data())
 
-        guard let hash else {
-            throw VMInvocationsError.panic
+        let accounts = x.state.accounts
+        guard try await account.permits(x.serviceIndex, for: index, in: accounts.value) else {
+            state.hostResult(.HUH)
+            return
         }
 
-        let lookupHistory = try await x.state.accounts.value.get(
-            serviceAccount: x.serviceIndex,
-            preimageHash: hash,
-            length: length,
-        )
-        let historyCount = lookupHistory?.count
-        let minHoldSlot = max(0, Int(timeslot) - config.value.preimagePurgePeriod)
-
-        let canExpunge = historyCount == 0 || (historyCount == 2 && lookupHistory![1] < minHoldSlot)
-        let isAvailable1 = historyCount == 1
-        let isAvailable3 = historyCount == 3 && (lookupHistory![1] < minHoldSlot)
-
-        let canForget = canExpunge || isAvailable1 || isAvailable3
-
-        if !canForget {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-        } else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-            if canExpunge {
-                try await x.state.accounts.set(serviceAccount: x.serviceIndex, preimageHash: hash, length: length, value: nil)
-                x.state.accounts.set(serviceAccount: x.serviceIndex, preimageHash: hash, value: nil)
-            } else if isAvailable1, var lookupHistory {
-                try lookupHistory.append(timeslot)
-                try await x.state.accounts.set(
-                    serviceAccount: x.serviceIndex,
-                    preimageHash: hash,
-                    length: length,
-                    value: lookupHistory,
-                )
-            } else if isAvailable3, var lookupHistory {
-                lookupHistory = [lookupHistory[2], timeslot]
-                try await x.state.accounts.set(
-                    serviceAccount: x.serviceIndex,
-                    preimageHash: hash,
-                    length: length,
-                    value: lookupHistory,
-                )
+        let history = try await accounts.value.get(serviceAccount: index, preimageHash: hash, length: length)
+        let newHistory: StateKeys.ServiceAccountLookupKey.Value
+        if var history {
+            guard history.count == 2 else {
+                state.hostResult(.HUH)
+                return
             }
+            try history.append(timeslot)
+            newHistory = history
+        } else {
+            newHistory = []
         }
+
+        var updatedAccount = account
+        guard updatedAccount.updateFootprintPreimage(oldValue: history, newValue: newHistory, length: length),
+              updatedAccount.totalBalance >= updatedAccount.thresholdBalance(config: config)
+        else {
+            state.hostResult(.FULL)
+            return
+        }
+
+        try await accounts.set(serviceAccount: index, preimageHash: hash, length: length, value: newHistory)
+        state.hostResult(.OK)
+    }
+}
+
+/// Cancel, mark unavailable, or expunge a preimage lookup
+public class Forget: HostCall {
+    public static var identifier: UInt8 {
+        26
+    }
+
+    public let x: AccumulateResultContext
+    public let timeslot: TimeslotIndex
+
+    public init(x: AccumulateResultContext, timeslot: TimeslotIndex) {
+        self.x = x
+        self.timeslot = timeslot
+    }
+
+    public func _callImpl(config: ProtocolConfigRef, state: VMState) async throws {
+        guard let (index, account, hash, length) = try await x.preimageRequest(state: state) else {
+            return
+        }
+
+        let accounts = x.state.accounts
+        guard try await account.permits(x.serviceIndex, for: index, in: accounts.value),
+              let history = try await accounts.value.get(serviceAccount: index, preimageHash: hash, length: length)
+        else {
+            state.hostResult(.HUH)
+            return
+        }
+
+        let minHoldSlot = Int(timeslot) - config.value.preimagePurgePeriod
+        let newHistory: StateKeys.ServiceAccountLookupKey.Value?
+        switch history.count {
+        case 0:
+            newHistory = nil
+        case 1:
+            newHistory = [history[0], timeslot]
+        case 2 where history[1] < minHoldSlot:
+            newHistory = nil
+            accounts.set(serviceAccount: index, preimageHash: hash, value: nil)
+        case 3 where history[1] < minHoldSlot:
+            newHistory = [history[2], timeslot]
+        default:
+            state.hostResult(.HUH)
+            return
+        }
+
+        try await accounts.set(serviceAccount: index, preimageHash: hash, length: length, value: newHistory)
+        state.hostResult(.OK)
     }
 }
 
 /// Set the service's accumulation output hash
 public class Yield: HostCall {
     public static var identifier: UInt8 {
-        26
+        27
     }
 
     public let x: AccumulateResultContext
@@ -667,7 +767,7 @@ public class Yield: HostCall {
 /// Queue a requested preimage for integration after accumulation
 public class Provide: HostCall {
     public static var identifier: UInt8 {
-        27
+        28
     }
 
     public let x: AccumulateResultContext
@@ -677,42 +777,32 @@ public class Provide: HostCall {
     }
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
-        let serviceIndex: UInt32 = if x.serviceIndex == UInt64.max {
-            x.serviceIndex
-        } else {
-            state.readRegister(.init(raw: 7))
-        }
-        let startAddr: UInt32 = state.readRegister(Registers.Index(raw: 8))
-        let rawLength: UInt64 = state.readRegister(Registers.Index(raw: 9))
-        guard let length = UInt32(exactly: rawLength) else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
+        let (address, length): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 8), Registers.Index(raw: 9))
+        guard length < UInt32.max - 1 else {
+            state.hostResult(.HUH)
             return
         }
-        let preimage = try? state.readMemory(address: startAddr, length: Int(length))
-        let accountDetails = try await x.state.accounts.value.get(serviceAccount: serviceIndex)
-        var preimageLookupOk = false
-        if let preimage {
-            let lookup = try await x.state.accounts.value.get(
-                serviceAccount: serviceIndex,
-                preimageHash: Blake2b256.hash(preimage),
-                length: length,
-            )
-            if let lookup, lookup.isEmpty {
-                preimageLookupOk = true
-            }
+
+        let preimage = try state.hostData(address: address, length: length)
+        let accounts = x.state.accounts.value
+        guard let index = state.selectedService(7, caller: x.serviceIndex),
+              try await accounts.get(serviceAccount: index) != nil
+        else {
+            state.hostResult(.WHO)
+            return
         }
 
-        if preimage == nil {
-            throw VMInvocationsError.panic
-        } else if accountDetails == nil {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.WHO.rawValue)
-        } else if !preimageLookupOk {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-        } else if x.provide.contains(.init(service: serviceIndex, preimage: preimage!)) {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-        } else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.OK.rawValue)
-            x.provide.insert(.init(service: serviceIndex, preimage: preimage!))
+        let history = try await accounts.get(
+            serviceAccount: index,
+            preimageHash: Blake2b256.hash(preimage),
+            length: UInt32(length),
+        )
+        guard let history, history.isEmpty else {
+            state.hostResult(.HUH)
+            return
         }
+
+        let result = x.provide.insert(.init(service: index, preimage: preimage))
+        state.hostResult(result.inserted ? .OK : .HUH)
     }
 }

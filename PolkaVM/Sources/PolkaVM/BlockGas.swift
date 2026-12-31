@@ -117,7 +117,7 @@ enum BlockGas {
         let opcode = byte(0)
         let low = register(byte(1) & 15)
         let high = register(byte(1) >> 4)
-        let third = register(byte(2))
+        let third = register(byte(2) & 15)
 
         var op = Operation()
         switch opcode {

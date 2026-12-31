@@ -8,12 +8,12 @@ public enum Bandersnatch: KeyType {
         case createPublicKeyFailed(Int)
         case createRingContextFailed(Int)
         case ringVRFSignFailed(Int)
-        case ietfVRFSignFailed(Int)
+        case thinVRFSignFailed(Int)
         case createRingCommitmentFromRingFailed(Int)
         case createRingCommitmentFromDataFailed(Int)
         case serializeRingCommitmentFailed(Int)
         case ringVRFVerifyFailed(Int)
-        case ietfVRFVerifyFailed(Int)
+        case thinVRFVerifyFailed(Int)
         case getOutputFailed(Int)
     }
 
@@ -37,11 +37,11 @@ public enum Bandersnatch: KeyType {
         /// Non-Anonymous VRF signature.
         ///
         /// Used for ticket claiming during block production.
-        public func ietfVRFSign(vrfInputData: Data, auxData: Data = Data()) throws -> Data96 {
+        public func thinVRFSign(vrfInputData: Data, auxData: Data = Data()) throws -> Data96 {
             var output = Data(repeating: 0, count: 96)
 
             try FFIUtils.call(vrfInputData, auxData, out: &output) { ptrs, out_buf in
-                prover_ietf_vrf_sign(
+                prover_thin_vrf_sign(
                     ptr.ptr.value,
                     ptrs[0].ptr,
                     ptrs[0].count,
@@ -51,7 +51,7 @@ public enum Bandersnatch: KeyType {
                     out_buf.count,
                 )
             } onErr: { err throws(Error) in
-                throw .ietfVRFSignFailed(err)
+                throw .thinVRFSignFailed(err)
             }
 
             return Data96(Data(output))!
@@ -145,13 +145,13 @@ public enum Bandersnatch: KeyType {
         /// Not used with Safrole test vectors.
         ///
         /// On success returns the VRF output hash.
-        public func ietfVRFVerify(
+        public func thinVRFVerify(
             vrfInputData: Data, auxData: Data = Data(), signature: Data96,
         ) throws(Error) -> Data32 {
             var output = Data(repeating: 0, count: 32)
 
             try FFIUtils.call(vrfInputData, auxData, signature.data, out: &output) { ptrs, out_buf in
-                verifier_ietf_vrf_verify(
+                verifier_thin_vrf_verify(
                     ptr.value,
                     ptrs[0].ptr,
                     ptrs[0].count,
@@ -163,7 +163,7 @@ public enum Bandersnatch: KeyType {
                     out_buf.count,
                 )
             } onErr: { err throws(Error) in
-                throw .ietfVRFVerifyFailed(err)
+                throw .thinVRFVerifyFailed(err)
             }
 
             return Data32(output)!
@@ -320,11 +320,11 @@ public enum Bandersnatch: KeyType {
         }
     }
 
-    public static func getIetfSignatureOutput(signature input: Data96) throws -> Data32 {
+    public static func getThinSignatureOutput(signature input: Data96) throws -> Data32 {
         var output = Data(repeating: 0, count: 32)
 
         try FFIUtils.call(input.data, out: &output) { ptrs, out_buf in
-            get_ietf_signature_output(
+            get_thin_signature_output(
                 ptrs[0].ptr,
                 ptrs[0].count,
                 out_buf.ptr,

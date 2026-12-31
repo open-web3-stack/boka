@@ -63,32 +63,18 @@ extension Accumulation {
     private func parallelizedAccumulate(
         config: ProtocolConfigRef,
         state: AccumulateState,
+        services: Set<ServiceIndex>,
         transfers: [DeferredTransfers],
         workReports: [WorkReport],
         alwaysAcc: [ServiceIndex: Gas],
         timeslot: TimeslotIndex,
     ) async throws -> ParallelAccumulationOutput {
-        var services = [ServiceIndex]()
         var gasUsed: [(serviceIndex: ServiceIndex, gas: Gas)] = []
         var commitments = Set<Commitment>()
         var currentState = state
         var servicePreimageSet = Set<ServicePreimagePair>()
 
-        // get services to accumulate
-        for report in workReports {
-            for digest in report.digests {
-                services.append(digest.serviceIndex)
-            }
-        }
-        for service in alwaysAcc.keys {
-            services.append(service)
-        }
-        for service in transfers.map(\.destination) {
-            services.append(service)
-        }
-
-        let uniqueServices = Set(services)
-        logger.debug("[∆*] services to accumulate: \(Array(uniqueServices))")
+        logger.debug("[∆*] services to accumulate: \(services)")
 
         let batchState = currentState
 
@@ -99,7 +85,7 @@ extension Accumulation {
             of: (ServiceIndex, AccumulationResult).self,
             returning: [(ServiceIndex, AccumulationResult)].self,
         ) { group in
-            for service in uniqueServices {
+            for service in services {
                 group.addTask { [batchState] in
                     return try await Self.singleAccumulate(
                         config: config,
@@ -120,55 +106,41 @@ extension Accumulation {
             return results.sorted { $0.0 < $1.0 }
         }
 
-        // parallel batch results merging
+        // Only a service and its effective supervisor may modify an existing account.
+        // Resolve conflicts against the original results, before discarding any of them.
+        var supervisedChanges = Set<ServiceIndex>()
+        for (service, output) in batchResults {
+            let changes = output.state.accounts.changes
+            for index in changes.altered where index != service && changes.newAccounts[index] == nil {
+                supervisedChanges.insert(index)
+            }
+            supervisedChanges.formUnion(changes.removed)
+        }
+
         var batchAccountChanges = AccountChanges()
         var newTransfers: [DeferredTransfers] = []
-        for (service, singleOutput) in batchResults {
-            // u
-            gasUsed.append((service, singleOutput.gasUsed))
+        var accepted: [(ServiceIndex, AccumulationResult)] = []
 
-            // b
-            if let commitment = singleOutput.commitment {
+        for (service, output) in batchResults {
+            // Gas and preimages still count when a supervisor overrides the junior's changes.
+            gasUsed.append((service, output.gasUsed))
+            servicePreimageSet.formUnion(output.provide)
+
+            let changes = output.state.accounts.changes
+            if supervisedChanges.contains(service), changes.altered.contains(service) {
+                continue
+            }
+
+            accepted.append((service, output))
+            if let commitment = output.commitment {
                 commitments.insert(Commitment(service: service, hash: commitment))
             }
-
-            // t'
-            for transfer in singleOutput.transfers {
-                newTransfers.append(transfer)
-            }
-
-            // collect preimages to integrate
-            servicePreimageSet.formUnion(singleOutput.provide)
-
-            // collect batch account changes
-            var changes = singleOutput.state.accounts.changes
-            // A foreign account recreated within an invocation is present in its
-            // posterior state, so it is neither removed nor contributed as new.
-            // Its prior state (or its own accumulation result) survives the merge.
-            for index in changes.newAccounts.keys where index != service && changes.removed.contains(index) {
-                guard try await batchState.accounts.value.get(serviceAccount: index) != nil,
-                      try await singleOutput.state.accounts.value.get(serviceAccount: index) != nil
-                else {
-                    continue
-                }
-                changes.newAccounts[index] = nil
-                changes.removed.remove(index)
-                changes.altered.remove(index)
-                changes.updates.removeAll { update in
-                    switch update {
-                    case let .newAccount(target, _), let .removeAccount(target), let .updateAccount(target, _),
-                         let .updateStorage(target, _, _), let .updatePreimage(target, _, _), let .updateLookup(target, _, _, _):
-                        target == index
-                    }
-                }
-            }
+            newTransfers.append(contentsOf: output.transfers)
             try batchAccountChanges.checkAndMerge(with: changes)
         }
 
-        Self.mergePrivilegedUpdates(into: &currentState, from: batchResults)
-
-        // d'
-        try await batchAccountChanges.apply(to: currentState.accounts) // (d U n) ∖ m
+        Self.mergePrivilegedUpdates(into: &currentState, from: accepted)
+        try await batchAccountChanges.apply(to: currentState.accounts)
         try await preimageIntegration(
             servicePreimageSet: servicePreimageSet,
             accounts: currentState.accounts,
@@ -239,6 +211,42 @@ extension Accumulation {
         }
     }
 
+    /// Preserve transfer order while keeping a junior and its supervisor out of the same transfer batch.
+    static func partitionTransfers(
+        _ transfers: [DeferredTransfers],
+        services: Set<ServiceIndex>,
+        accounts: ServiceAccounts,
+    ) async throws -> (ready: [DeferredTransfers], queued: [DeferredTransfers]) {
+        var ready: [DeferredTransfers] = []
+        var queued: [DeferredTransfers] = []
+        var recipients = Set<ServiceIndex>()
+        var supervisors = Set<ServiceIndex>()
+
+        for transfer in transfers {
+            let id = transfer.destination
+            guard let account = try await accounts.get(serviceAccount: id) else {
+                ready.append(transfer)
+                continue
+            }
+
+            let supervisor = try await account.effectiveSupervisor(of: id, in: accounts)
+            let isJunior = supervisor != id
+            let supervisorAccumulates = isJunior && (services.contains(supervisor) || recipients.contains(supervisor))
+
+            if supervisors.contains(id) || supervisorAccumulates {
+                queued.append(transfer)
+                continue
+            }
+
+            ready.append(transfer)
+            recipients.insert(id)
+            if isJunior {
+                supervisors.insert(supervisor)
+            }
+        }
+        return (ready, queued)
+    }
+
     /// outer accumulate function ∆+
     private func outerAccumulate(
         config: ProtocolConfigRef,
@@ -269,8 +277,20 @@ extension Accumulation {
             }
         }
 
-        let n = i + transfers.count + alwaysAcc.count
+        let reports = Array(workReports.prefix(i))
+        var services = Set(alwaysAcc.keys)
+        for report in reports {
+            services.formUnion(report.digests.lazy.map(\.serviceIndex))
+        }
 
+        let (ready, queued) = try await Self.partitionTransfers(
+            transfers,
+            services: services,
+            accounts: state.accounts.value,
+        )
+        services.formUnion(ready.lazy.map(\.destination))
+
+        let n = i + ready.count + alwaysAcc.count
         if n == 0 {
             return AccumulationOutput(
                 numAccumulated: 0,
@@ -285,8 +305,9 @@ extension Accumulation {
             let parallelOutput = try await parallelizedAccumulate(
                 config: config,
                 state: state,
-                transfers: transfers,
-                workReports: Array(workReports[0 ..< i]),
+                services: services,
+                transfers: ready,
+                workReports: reports,
                 alwaysAcc: alwaysAcc,
                 timeslot: timeslot,
             )
@@ -295,7 +316,7 @@ extension Accumulation {
             let outerOutput = try await outerAccumulate(
                 config: config,
                 state: parallelOutput.state,
-                transfers: parallelOutput.transfers,
+                transfers: queued + parallelOutput.transfers,
                 workReports: Array(workReports[i ..< workReports.count]),
                 alwaysAcc: [:],
                 gasLimit: gasLimit + transfersGas - parallelGasUsed,
@@ -306,7 +327,7 @@ extension Accumulation {
                 state: outerOutput.state,
                 commitments: parallelOutput.commitments.union(outerOutput.commitments),
                 gasUsed: parallelOutput.gasUsed + outerOutput.gasUsed,
-                processedTransfers: transfers + outerOutput.processedTransfers,
+                processedTransfers: ready + outerOutput.processedTransfers,
             )
         }
     }

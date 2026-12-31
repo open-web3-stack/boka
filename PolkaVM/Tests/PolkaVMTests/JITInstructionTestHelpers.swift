@@ -63,9 +63,9 @@ enum ProgramBlobBuilder {
         heapPages: UInt16 = 0,
         stackSize: UInt32 = 0,
     ) -> Data {
-        var blob = Data()
+        var blob = Data([0]) // Empty metadata
 
-        // StandardProgram format:
+        // StandardProgram fields following metadata:
         // 1. readOnlyLen (3 bytes, little endian)
         // 2. readWriteLen (3 bytes, little endian)
         // 3. heapPages (2 bytes, little endian)

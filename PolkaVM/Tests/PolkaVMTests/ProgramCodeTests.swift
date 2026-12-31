@@ -50,6 +50,7 @@ struct ProgramTests {
     }
 
     @Test func invalidJumpTableEncodeSize() {
+        #expect(throws: ProgramCode.Error.invalidJumpTableEncodeSize) { try ProgramCode(Data([0, 5, 1, 0, 1])) }
         let data = Data([1, 0xFF, 0, 0])
         #expect(throws: ProgramCode.Error.invalidJumpTableEncodeSize) { try ProgramCode(data) }
     }

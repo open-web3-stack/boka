@@ -52,10 +52,74 @@ public class Export: HostCall {
     }
 }
 
+/// Compile a reusable inner program from memory or a historical preimage.
+public struct Compile: HostCall {
+    public static let identifier: UInt8 = 9
+    let refine: RefineContext
+
+    public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
+        let context = refine.context
+        guard context.handles.count < 128 else {
+            state.hostResult(.FULL)
+            return
+        }
+
+        let mode: UInt64 = state.readRegister(Registers.Index(raw: 7))
+        let address: UInt64 = state.readRegister(Registers.Index(raw: 8))
+        let length: UInt64 = state.readRegister(Registers.Index(raw: 9))
+
+        let code: Data
+        switch mode {
+        case 0:
+            code = try state.hostData(address: address, length: length)
+        case 1:
+            let offset: UInt64 = state.readRegister(Registers.Index(raw: 10))
+            let hash = try state.hostData(address: address, length: 32)
+            guard let index = state.selectedService(11, caller: refine.service),
+                  try await refine.serviceAccounts.get(serviceAccount: index) != nil
+            else {
+                state.hostResult(.NONE)
+                return
+            }
+
+            let preimage = try await refine.serviceAccounts.historicalLookup(
+                serviceAccount: index,
+                timeslot: refine.workPackage.context.lookupAnchor.timeslot,
+                preimageHash: Data32(hash)!,
+            )
+            guard let preimage else {
+                state.hostResult(.NONE)
+                return
+            }
+            code = preimage.dropFirst(Int(clamping: offset)).prefix(Int(clamping: length))
+        default:
+            state.hostResult(.HUH)
+            return
+        }
+
+        let program: ProgramCode
+        do {
+            program = try ProgramCode(code)
+            try program.validate(pc: 0)
+        } catch {
+            state.hostResult(.HUH)
+            return
+        }
+
+        var handle: UInt64 = 0
+        while context.handles.contains(handle) {
+            handle += 1
+        }
+        context.handles.insert(handle)
+        context.modules[handle] = program
+        state.writeRegister(Registers.Index(raw: 7), handle)
+    }
+}
+
 /// Create an inner PVM
 public class Machine: HostCall {
     public static var identifier: UInt8 {
-        9
+        10
     }
 
     public let context: RefineContext.ContextType
@@ -69,42 +133,32 @@ public class Machine: HostCall {
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.FULL.rawValue)
             return
         }
-        let regs: [UInt64] = state.readRegisters(in: 7 ..< 10)
 
-        guard fitsMemoryRange(address: regs[0], length: regs[1]), let length = Int(exactly: regs[1]) else {
-            throw VMInvocationsError.panic
+        let (handle, initialPC): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
+        guard let program = context.modules[handle] else {
+            state.hostResult(.WHO)
+            return
         }
-        let isReadable = state.isMemoryReadable(address: regs[0], length: length)
+        guard let pc = UInt32(exactly: initialPC), program.isValidInstructionPC(pc) else {
+            state.hostResult(.HUH)
+            return
+        }
 
         var innerVmIndex: UInt64 = 0
         while context.pvms[innerVmIndex] != nil {
             innerVmIndex += 1
         }
 
-        let code = isReadable ? try state.readMemory(address: regs[0], length: length) : nil
-        let initialPC: UInt64 = state.readRegister(Registers.Index(raw: 9))
         let mem = try GeneralMemory(pageMap: [], chunks: [])
-
-        guard let code else {
-            throw VMInvocationsError.panic
-        }
-
-        guard let program = try? ProgramCode(code),
-              let pc = UInt32(exactly: initialPC),
-              (try? program.validate(pc: pc)) != nil
-        else {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.HUH.rawValue)
-            return
-        }
         state.writeRegister(Registers.Index(raw: 7), innerVmIndex)
-        context.pvms[innerVmIndex] = InnerPvm(program: program, memory: mem, pc: pc)
+        context.pvms[innerVmIndex] = InnerPvm(handle: handle, program: program, memory: mem, pc: pc)
     }
 }
 
 /// Peek (read inner memory into outer memory)
 public class Peek: HostCall {
     public static var identifier: UInt8 {
-        10
+        11
     }
 
     public let context: RefineContext.ContextType
@@ -139,7 +193,7 @@ public class Peek: HostCall {
 /// Poke (write outer memory into inner memory)
 public class Poke: HostCall {
     public static var identifier: UInt8 {
-        11
+        12
     }
 
     public let context: RefineContext.ContextType
@@ -176,7 +230,7 @@ public class Poke: HostCall {
 /// Modify pages in the inner PVM
 public class Pages: HostCall {
     public static var identifier: UInt8 {
-        12
+        13
     }
 
     public let context: RefineContext.ContextType
@@ -213,7 +267,7 @@ public class Pages: HostCall {
 /// Invoke an inner PVM
 public class Invoke: HostCall {
     public static var identifier: UInt8 {
-        13
+        14
     }
 
     public let context: RefineContext.ContextType
@@ -290,18 +344,20 @@ public class Invoke: HostCall {
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCodeInner.OOG.rawValue)
         case .panic:
             context.pvms[pvmIndex]?.pc = 0
+            context.pvms[pvmIndex]?.blockGasCharged = false
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCodeInner.PANIC.rawValue)
         case .halt:
             context.pvms[pvmIndex]?.pc = 0
+            context.pvms[pvmIndex]?.blockGasCharged = false
             state.writeRegister(Registers.Index(raw: 7), HostCallResultCodeInner.HALT.rawValue)
         }
     }
 }
 
-/// Expunge an inner PVM
+/// Expunge an inner PVM or a compiled module
 public class Expunge: HostCall {
     public static var identifier: UInt8 {
-        14
+        15
     }
 
     public let context: RefineContext.ContextType
@@ -311,14 +367,25 @@ public class Expunge: HostCall {
     }
 
     public func _callImpl(config _: ProtocolConfigRef, state: VMState) async throws {
-        let reg7: UInt64 = state.readRegister(Registers.Index(raw: 7))
+        let (mode, index): (UInt64, UInt64) = state.readRegister(Registers.Index(raw: 7), Registers.Index(raw: 8))
 
-        if context.pvms[reg7] == nil {
-            state.writeRegister(Registers.Index(raw: 7), HostCallResultCode.WHO.rawValue)
-            return
+        switch mode {
+        case 0:
+            guard let machine = context.pvms.removeValue(forKey: index) else {
+                state.hostResult(.WHO)
+                return
+            }
+            context.releaseIfUnused(machine.handle)
+            state.writeRegister(Registers.Index(raw: 7), machine.pc)
+        case 1:
+            guard context.modules.removeValue(forKey: index) != nil else {
+                state.hostResult(.WHO)
+                return
+            }
+            context.releaseIfUnused(index)
+            state.hostResult(.OK)
+        default:
+            state.hostResult(.HUH)
         }
-
-        state.writeRegister(Registers.Index(raw: 7), context.pvms[reg7]!.pc)
-        context.pvms.removeValue(forKey: reg7)
     }
 }

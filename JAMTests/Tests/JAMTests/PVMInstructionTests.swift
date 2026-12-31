@@ -10,7 +10,7 @@ struct PVMInstructionTests {
         _ = await invokePVM(
             config: DefaultPvmConfig(),
             executionMode: [],
-            blob: Data([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
+            blob: Data([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
             pc: 0,
             gas: Gas(100_000),
             argumentData: Data(),
@@ -26,7 +26,7 @@ struct PVMInstructionTests {
         let (exitReason, _, _) = await invokePVM(
             config: DefaultPvmConfig(),
             executionMode: [],
-            blob: Data([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 1]),
+            blob: Data([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 1]),
             pc: 0,
             gas: Gas(0),
             argumentData: Data(),
@@ -40,7 +40,7 @@ struct PVMInstructionTests {
         _ = await invokePVM(
             config: DefaultPvmConfig(),
             executionMode: [],
-            blob: Data([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
+            blob: Data([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
             pc: 0,
             gas: Gas(100_000),
             argumentData: Data(repeating: 0xFF, count: 1000),
@@ -52,7 +52,7 @@ struct PVMInstructionTests {
         _ = await invokePVM(
             config: DefaultPvmConfig(),
             executionMode: [],
-            blob: Data([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
+            blob: Data([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]),
             pc: 0,
             gas: Gas(1_000_000_000_000),
             argumentData: Data(),

@@ -161,14 +161,6 @@ extension Disputes {
             if vote == 0 {
                 tobeRemoved.insert(hash)
                 newJudgements.badSet.insert(hash)
-
-                let faults = disputes.faults.filter { $0.reportHash == hash }
-                for fault in faults {
-                    // check faults are indeed invalid
-                    guard fault.vote else {
-                        throw .invalidFaults
-                    }
-                }
             } else if vote == third_validators {
                 // wonky
                 tobeRemoved.insert(hash)
@@ -176,20 +168,22 @@ extension Disputes {
             } else if vote == two_third_plus_one_validators {
                 // any verdict containing solely valid judgements
                 // implies the same report having at least one valid entry in the faults sequence f
-                let faults = disputes.faults.filter { $0.reportHash == hash }
-                guard faults.count >= 1 else {
+                guard disputes.faults.contains(where: { $0.reportHash == hash }) else {
                     throw .expectInFaults
-                }
-                for fault in faults {
-                    // check faults are indeed invalid
-                    guard !fault.vote else {
-                        throw .invalidFaults
-                    }
                 }
 
                 newJudgements.goodSet.insert(hash)
             } else {
                 throw .invalidJudgementsCount
+            }
+        }
+
+        // A fault must contradict a definite verdict from this or a previous block.
+        for fault in disputes.faults {
+            guard newJudgements.badSet.contains(fault.reportHash) == fault.vote,
+                  newJudgements.goodSet.contains(fault.reportHash) != fault.vote
+            else {
+                throw .invalidFaults
             }
         }
 

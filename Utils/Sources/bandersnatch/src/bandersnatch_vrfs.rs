@@ -4,19 +4,16 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_vrf::reexports::ark_serialize;
 use ark_vrf::suites::bandersnatch;
 use bandersnatch::{
-    IetfProof, Input, Output, PcsParams, Public, RingProof, RingProofParams, Secret,
+    Input, Output, PcsParams, Public, RingProof, RingSetup as RingProofParams, Secret, ThinProof,
+    VrfIo,
 };
 
-// This is the IETF `Prove` procedure output as described in section 2.2
-// of the Bandersnatch VRFs specification
 #[derive(CanonicalSerialize, CanonicalDeserialize)]
-pub struct IetfVrfSignature {
+pub struct ThinVrfSignature {
     pub output: Output,
-    proof: IetfProof,
+    proof: ThinProof,
 }
 
-// This is the IETF `Prove` procedure output as described in section 4.2
-// of the Bandersnatch VRFs specification
 #[derive(CanonicalSerialize, CanonicalDeserialize)]
 pub struct RingVrfSignature {
     output: Output,
@@ -56,10 +53,14 @@ fn ring_context_params() -> &'static PcsParams {
 
 // Construct VRF Input Point from arbitrary data (section 1.2)
 pub fn vrf_input_point(vrf_input_data: &[u8]) -> Result<Input, ()> {
-    let point =
-        <bandersnatch::BandersnatchSha512Ell2 as ark_vrf::Suite>::data_to_point(vrf_input_data)
-            .ok_or(())?;
-    Ok(Input::from(point))
+    Input::new(vrf_input_data).map_err(|_| ())
+}
+
+/// # Safety
+/// Each non-null pointer must remain a valid public key while iterating.
+pub unsafe fn ring_members(ring: &[*const Public]) -> impl Iterator<Item = Public> + '_ {
+    ring.iter()
+        .map(|pk| unsafe { pk.as_ref().copied().unwrap_or_else(Public::padding) })
 }
 
 /// Anonymous VRF signature.
@@ -74,31 +75,16 @@ pub fn ring_vrf_sign(
     aux_data: &[u8],
     out_buf: &mut [u8],
 ) -> Result<(), ()> {
-    use ark_vrf::ring::Prover as _;
-
-    let input = vrf_input_point(vrf_input_data)?;
-    let output = secret.output(input);
-
-    // Backend currently requires the wrapped type (plain affine points)
-    let pts: Vec<_> = unsafe {
-        ring.iter()
-            .map(|pk| {
-                if pk.is_null() {
-                    RingProofParams::padding_point()
-                } else {
-                    (*(*pk)).0
-                }
-            })
-            .collect()
+    let io = secret.vrf_io(vrf_input_point(vrf_input_data)?);
+    let prover_key = ctx
+        .prover_key(unsafe { ring_members(ring) })
+        .map_err(|_| ())?;
+    let prover = ctx.ring_context().ring_prover(prover_key, prover_idx);
+    let proof = secret.prove_ring(io, aux_data, &prover);
+    let signature = RingVrfSignature {
+        output: io.output,
+        proof,
     };
-
-    // Proof construction
-    let prover_key = ctx.prover_key(&pts);
-    let prover = ctx.prover(prover_key, prover_idx);
-    let proof = secret.prove(input, output, aux_data, &prover);
-
-    // Output and Ring Proof bundled together (as per section 2.2)
-    let signature = RingVrfSignature { output, proof };
     signature.serialize_compressed(out_buf).map_err(|_| ())
 }
 
@@ -106,21 +92,18 @@ pub fn ring_vrf_sign(
 ///
 /// Used for ticket claiming during block production.
 /// Not used with Safrole test vectors.
-pub fn ietf_vrf_sign(
+pub fn thin_vrf_sign(
     secret: &Secret,
     vrf_input_data: &[u8],
     aux_data: &[u8],
     out_buf: &mut [u8],
 ) -> Result<(), ()> {
-    use ark_vrf::ietf::Prover as _;
-
-    let input = vrf_input_point(vrf_input_data)?;
-    let output = secret.output(input);
-
-    let proof = secret.prove(input, output, aux_data);
-
-    // Output and IETF Proof bundled together (as per section 2.2)
-    let signature = IetfVrfSignature { output, proof };
+    let io = secret.vrf_io(vrf_input_point(vrf_input_data)?);
+    let proof = secret.prove_thin(io, aux_data);
+    let signature = ThinVrfSignature {
+        output: io.output,
+        proof,
+    };
     signature.serialize_compressed(out_buf).map_err(|_| ())
 }
 
@@ -140,8 +123,6 @@ pub fn ring_vrf_verify(
     signature: &[u8],
     out_buf: &mut [u8],
 ) -> Result<(), ()> {
-    use ark_vrf::ring::Verifier as _;
-
     let signature = RingVrfSignature::deserialize_compressed(signature).map_err(|_| ())?;
 
     let input = vrf_input_point(vrf_input_data)?;
@@ -153,16 +134,12 @@ pub fn ring_vrf_verify(
     // RingProofParams::verifier_key() method, but is more expensive.
     // In other words, we prefer computing the commitment once, when the keyset changes.
     let verifier_key = ctx.verifier_key_from_commitment(commitment.clone());
-    let verifier = ctx.verifier(verifier_key);
-    if let Err(_) = Public::verify(input, output, aux_data, &signature.proof, &verifier) {
-        // println!("Ring signature verification failure {:?}", e);
-        return Err(());
-    }
-    // println!("Ring signature verified");
-
-    // This truncated hash is the actual value used as ticket-id/score in JAM
-    out_buf.copy_from_slice(&output.hash()[..32]);
-
+    let verifier = ctx.ring_context().ring_verifier(verifier_key);
+    signature
+        .proof
+        .verify(VrfIo { input, output }, aux_data, &verifier)
+        .map_err(|_| ())?;
+    out_buf.copy_from_slice(&output.hash::<32>());
     Ok(())
 }
 
@@ -172,33 +149,21 @@ pub fn ring_vrf_verify(
 /// Not used with Safrole test vectors.
 ///
 /// On success returns the VRF output hash.
-pub fn ietf_vrf_verify(
+pub fn thin_vrf_verify(
     public: &Public,
     vrf_input_data: &[u8],
     aux_data: &[u8],
     signature: &[u8],
     out_buf: &mut [u8],
 ) -> Result<(), ()> {
-    use ark_vrf::ietf::Verifier as _;
-
-    let signature = IetfVrfSignature::deserialize_compressed(signature).map_err(|_| ())?;
+    let signature = ThinVrfSignature::deserialize_compressed(signature).map_err(|_| ())?;
 
     let input = vrf_input_point(vrf_input_data)?;
     let output = signature.output;
 
-    if public
-        .verify(input, output, aux_data, &signature.proof)
-        .is_err()
-    {
-        // println!("Ietf signature verification failure");
-        return Err(());
-    }
-    // println!("Ietf signature verified");
-
-    // This is the actual value used as ticket-id/score
-    // NOTE: as far as vrf_input_data is the same, this matches the one produced
-    // using the ring-vrf (regardless of aux_data).
-    out_buf.copy_from_slice(&output.hash()[..32]);
-
+    public
+        .verify_thin(VrfIo { input, output }, aux_data, &signature.proof)
+        .map_err(|_| ())?;
+    out_buf.copy_from_slice(&output.hash::<32>());
     Ok(())
 }

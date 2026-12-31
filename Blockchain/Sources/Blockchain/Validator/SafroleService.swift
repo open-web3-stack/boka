@@ -105,6 +105,10 @@ public final class SafroleService: ServiceBase, @unchecked Sendable, OnGenesis, 
         return events
     }
 
+    enum TicketGenerationError: Error {
+        case invalidSigner
+    }
+
     public static func generateTickets(
         count: Int,
         validators: [ValidatorKey],
@@ -113,11 +117,14 @@ public final class SafroleService: ServiceBase, @unchecked Sendable, OnGenesis, 
         secret: Bandersnatch.SecretKey,
         idx: UInt32,
     ) throws -> [TicketItemAndOutput] {
-        let pubkeys = try validators.map {
-            try Bandersnatch.PublicKey(data: $0.bandersnatch)
+        let signerIndex = Int(idx)
+        guard validators.indices.contains(signerIndex), validators[signerIndex].bandersnatch == secret.publicKey.data else {
+            throw TicketGenerationError.invalidSigner
         }
 
-        let prover = Bandersnatch.Prover(sercret: secret, ring: pubkeys, proverIdx: UInt(idx), ctx: ringContext)
+        // Keep invalid peers in their original positions. The ring prover substitutes the padding point for nil.
+        let ring = validators.map { try? Bandersnatch.PublicKey(data: $0.bandersnatch) }
+        let prover = Bandersnatch.Prover(sercret: secret, ring: ring, proverIdx: UInt(idx), ctx: ringContext)
 
         var tickets: [TicketItemAndOutput] = []
 

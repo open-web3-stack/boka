@@ -68,9 +68,9 @@ struct BlockAuthorTests {
 
         let timeslot = timeProvider.getTime().timeToTimeslot(config: config)
 
-        // get the validator key
-        let idx = timeslot % UInt32(config.value.epochLength)
-        let devKey = try DevKeyStore.getDevKey(seed: idx % UInt32(config.value.initialValidatorCount))
+        let slotIndex = timeslot % UInt32(config.value.epochLength)
+        let validatorIndex = slotIndex % UInt32(state.currentValidators.count)
+        let devKey = try DevKeyStore.getDevKey(seed: validatorIndex)
         let keySecret = await keystore.get(Bandersnatch.self, publicKey: devKey.bandersnatch)
         let secretKey = try #require(keySecret)
 
@@ -80,12 +80,12 @@ struct BlockAuthorTests {
             entropy: state.entropyPool.t2,
             ringContext: Bandersnatch.RingContext(size: UInt(ProtocolConfig.MaxValidators.read(config: config))),
             secret: secretKey,
-            idx: UInt32(idx),
+            idx: validatorIndex,
         )[0]
 
         var validatorTickets = Array(repeating: Ticket.dummy(config: config), count: config.value.epochLength)
 
-        validatorTickets[Int(idx)] = Ticket(
+        validatorTickets[Int(slotIndex)] = Ticket(
             id: ticket.output,
             attempt: ticket.ticket.attempt,
         )

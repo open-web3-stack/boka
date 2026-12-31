@@ -147,6 +147,20 @@ struct ExtrinsicTypeTests {
     }
 
     @Test
+    func preimageExtrinsicLimits() throws {
+        let payload = Data(count: 1 << 17)
+        var items = (0 ..< 256).map { ExtrinsicPreimages.PreimageItem(serviceIndex: UInt32($0), data: payload) }
+        try ExtrinsicPreimages(preimages: items).validate(config: .tiny)
+        #expect(throws: ExtrinsicPreimages.Error.tooManyPreimages) {
+            try ExtrinsicPreimages(preimages: items + [.init(serviceIndex: 256, data: Data())]).validate(config: .tiny)
+        }
+        items[0].data.append(0)
+        #expect(throws: ExtrinsicPreimages.Error.preimagesTooBig) {
+            try ExtrinsicPreimages(preimages: items).validate(config: .tiny)
+        }
+    }
+
+    @Test
     func privilegedServicesEncodeFixedWidthGas() throws {
         let config = ProtocolConfigRef.tiny
         let services = try PrivilegedServices(
@@ -268,7 +282,6 @@ struct ExtrinsicTypeTests {
         var bitfield = ConfigSizeBitString<ProtocolConfig.TotalNumberOfCores>(config: config)
         bitfield[0] = true
         return ExtrinsicAvailability.AssuranceItem(
-            parentHash: data32(3),
             assurance: bitfield,
             validatorIndex: validatorIndex,
             signature: data64(4),

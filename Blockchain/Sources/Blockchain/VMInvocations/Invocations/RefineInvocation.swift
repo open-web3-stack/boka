@@ -36,8 +36,6 @@ public func refine(
         return (.failure(.codeTooLarge), [], Gas(0))
     }
 
-    let codeBlob = try CodeAndMeta(data: preimage).codeBlob
-
     let argumentData = try JamEncoder.encode(
         UInt(coreIndex),
         UInt(workItemIndex),
@@ -61,7 +59,7 @@ public func refine(
     let (exitReason, gasUsed, output) = await invokePVM(
         config: config,
         executionMode: [],
-        blob: codeBlob,
+        blob: preimage,
         pc: 0,
         gas: workItem.refineGasLimit,
         argumentData: argumentData,

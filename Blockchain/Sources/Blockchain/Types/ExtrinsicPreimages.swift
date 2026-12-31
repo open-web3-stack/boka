@@ -39,10 +39,22 @@ extension ExtrinsicPreimages.PreimageItem: Comparable {
 
 extension ExtrinsicPreimages: Validate {
     public enum Error: Swift.Error {
+        case tooManyPreimages
+        case preimagesTooBig
         case preimagesNotSorted
     }
 
     public func validate(config _: Config) throws {
+        guard preimages.count <= 256 else {
+            throw Error.tooManyPreimages
+        }
+        var remaining = 1 << 25
+        for item in preimages {
+            guard item.data.count <= remaining else {
+                throw Error.preimagesTooBig
+            }
+            remaining -= item.data.count
+        }
         guard preimages.isSortedAndUnique() else {
             throw Error.preimagesNotSorted
         }

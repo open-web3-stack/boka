@@ -3,6 +3,19 @@ import Testing
 @testable import Utils
 
 @Suite struct BandersnatchTests {
+    @Test func thinSignAndVerify() throws {
+        let key = try Bandersnatch.SecretKey(from: Data32())
+        let input = Data([1, 2, 3])
+        let auxiliary = Data([4, 5])
+        let signature = try key.thinVRFSign(vrfInputData: input, auxData: auxiliary)
+        let expected = try key.getOutput(vrfInputData: input)
+        #expect(try key.publicKey.thinVRFVerify(vrfInputData: input, auxData: auxiliary, signature: signature) == expected)
+        #expect(try Bandersnatch.getThinSignatureOutput(signature: signature) == expected)
+        #expect(throws: Bandersnatch.Error.self) {
+            try key.publicKey.thinVRFVerify(vrfInputData: input, signature: signature)
+        }
+    }
+
     @Test func ringSignAndVerify() throws {
         var seed = Data(repeating: 0x12, count: 32)
         var keys = [Bandersnatch.SecretKey]()
@@ -37,8 +50,13 @@ import Testing
         #expect(publicKey.data == secret.publicKey.data)
     }
 
-    @Test func publicKeyInitializationRejectsInvalidCompressedData() throws {
-        let invalid = try #require(Data32(Data(repeating: 0, count: 32)))
+    @Test(arguments: [
+        String(repeating: "00", count: 32),
+        // GP 0.8.1 fuzz case 1796667738_3068, slot 30, pending validator 11.
+        "24774c7b3b2d744c6b8930d9fb41ec317c431567fdebfdfbd65e81b8a98503b4",
+    ])
+    func publicKeyInitializationRejectsInvalidCompressedData(_ hex: String) throws {
+        let invalid = try #require(Data32(fromHexString: hex))
 
         do {
             _ = try Bandersnatch.PublicKey(data: invalid)

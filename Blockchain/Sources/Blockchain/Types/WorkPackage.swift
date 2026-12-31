@@ -91,25 +91,23 @@ extension WorkPackage {
 }
 
 extension WorkPackage {
-    /// a: work-package’s implied authorizer, the hash of the concatenation of the authorization code
-    /// and the configuration
+    /// Hash the program bytes following the metadata prefix together with the configuration.
     public func authorizer(serviceAccounts: some ServiceAccounts) async throws -> Data32? {
         guard let authorizationCode = try await authorizationCode(serviceAccounts: serviceAccounts) else {
             return nil
         }
-        return Blake2b256.hash(authorizationCode, configurationBlob)
+
+        let code = try CodeAndMeta.split(authorizationCode).codeBlob
+        return Blake2b256.hash(code, configurationBlob)
     }
 
     /// c: the authorization code
     public func authorizationCode(serviceAccounts: some ServiceAccounts) async throws -> Data? {
-        guard let preimage = try await serviceAccounts.historicalLookup(
+        try await serviceAccounts.historicalLookup(
             serviceAccount: authorizationServiceIndex,
             timeslot: context.lookupAnchor.timeslot,
             preimageHash: authorizationCodeHash,
-        ) else {
-            return nil
-        }
-        return try CodeAndMeta(data: preimage).codeBlob
+        )
     }
 }
 

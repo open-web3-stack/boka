@@ -3,8 +3,6 @@ import Utils
 
 public struct ExtrinsicAvailability: Sendable, Equatable, Codable {
     public struct AssuranceItem: Sendable, Equatable, Codable {
-        /// a
-        public var parentHash: Data32
         /// f
         public var assurance: ConfigSizeBitString<ProtocolConfig.TotalNumberOfCores>
         /// v
@@ -13,15 +11,18 @@ public struct ExtrinsicAvailability: Sendable, Equatable, Codable {
         public var signature: Ed25519Signature
 
         public init(
-            parentHash: Data32,
             assurance: ConfigSizeBitString<ProtocolConfig.TotalNumberOfCores>,
             validatorIndex: ValidatorIndex,
             signature: Ed25519Signature,
         ) {
-            self.parentHash = parentHash
             self.assurance = assurance
             self.validatorIndex = validatorIndex
             self.signature = signature
+        }
+
+        /// The signature binds the bitfield to the parent supplied by the block header.
+        func signingPayload(parentHash: Data32) -> Data {
+            SigningContext.available + Blake2b256.hash(parentHash, assurance).data
         }
     }
 

@@ -4,23 +4,23 @@ import Utils
 public struct Statistics: Sendable, Equatable, Codable {
     public struct Validator: Sendable, Equatable, Codable {
         // b: The number of blocks produced by the validator.
-        public var blocks: UInt32
+        @CodingAs<Compact<UInt32>> public var blocks: UInt32
         // t: The number of tickets introduced by the validator.
-        public var tickets: UInt32
+        @CodingAs<Compact<UInt32>> public var tickets: UInt32
         // p: The number of preimages introduced by the validator.
-        public var preimages: UInt32
+        @CodingAs<Compact<UInt32>> public var preimages: UInt32
         // d: The total number of octets across all preimages introduced by the validator.
-        public var preimagesBytes: UInt32
+        @CodingAs<Compact<UInt64>> public var preimagesBytes: UInt64
         // g: The number of reports guaranteed by the validator.
-        public var guarantees: UInt32
+        @CodingAs<Compact<UInt32>> public var guarantees: UInt32
         // a: The number of availability assurances made by the validator.
-        public var assurances: UInt32
+        @CodingAs<Compact<UInt32>> public var assurances: UInt32
 
         public init(
             blocks: UInt32,
             tickets: UInt32,
             preimages: UInt32,
-            preimagesBytes: UInt32,
+            preimagesBytes: UInt64,
             guarantees: UInt32,
             assurances: UInt32,
         ) {

@@ -15,7 +15,7 @@ public class ProgramCode {
 
     public enum Constants {
         public static let maxJumpTableEntriesCount: UInt64 = 1 << 24
-        public static let maxEncodeSize: UInt8 = 8
+        public static let maxEncodeSize: UInt8 = 4
         public static let maxCodeLength: UInt64 = 1 << 25
         public static let maxInstructionLength: UInt32 = 24
     }

@@ -415,7 +415,7 @@ extension State: ServiceAccounts {
             } else if lookupHistory.count == 2 {
                 isAvailable = lookupHistory[0] <= timeslot && timeslot < lookupHistory[1]
             } else if lookupHistory.count == 3 {
-                isAvailable = lookupHistory[0] <= timeslot && timeslot < lookupHistory[1] && lookupHistory[2] <= timeslot
+                isAvailable = (lookupHistory[0] <= timeslot && timeslot < lookupHistory[1]) || lookupHistory[2] <= timeslot
             }
 
             return isAvailable ? preimage : nil
@@ -435,7 +435,9 @@ extension State: ServiceAccounts {
             throw StateError.accountNotFound(index: index)
         }
 
-        oldAccount.updateFootprintStorage(key: key, oldValue: oldValue, newValue: value)
+        guard oldAccount.updateFootprintStorage(key: key, oldValue: oldValue, newValue: value) else {
+            throw StateError.footprintOverflow(index: index)
+        }
         layer[serviceAccount: index] = oldAccount
 
         // update value
@@ -468,7 +470,9 @@ extension State: ServiceAccounts {
             throw StateError.accountNotFound(index: index)
         }
 
-        oldAccount.updateFootprintPreimage(oldValue: oldValue, newValue: value, length: length)
+        guard oldAccount.updateFootprintPreimage(oldValue: oldValue, newValue: value, length: length) else {
+            throw StateError.footprintOverflow(index: index)
+        }
         layer[serviceAccount: index] = oldAccount
 
         // update value
@@ -592,6 +596,7 @@ extension State: CustomStringConvertible {
 
 public enum StateError: Error {
     case accountNotFound(index: ServiceIndex)
+    case footprintOverflow(index: ServiceIndex)
     case backendError(String)
 }
 

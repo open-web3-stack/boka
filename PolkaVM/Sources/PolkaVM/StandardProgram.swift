@@ -66,6 +66,9 @@ private final class StandardProgramTemplate: @unchecked Sendable {
         // Data is already thread-safe (value semantic, copy-on-write)
         var slice = Slice(base: blob, bounds: blob.startIndex ..< blob.endIndex)
 
+        // Metadata is opaque to the protocol and counts towards the full blob limit.
+        guard let metadataLength = slice.decode(), metadataLength <= slice.count else { throw StandardProgram.Error.invalidDataLength }
+        slice = slice.dropFirst(Int(metadataLength))
         guard let readOnlyLen: UInt32 = slice.decode(length: 3) else { throw StandardProgram.Error.invalidReadOnlyLength }
         guard let readWriteLen: UInt32 = slice.decode(length: 3) else { throw StandardProgram.Error.invalidReadWriteLength }
         guard let heapPages: UInt16 = slice.decode(length: 2) else { throw StandardProgram.Error.invalidHeapPages }
@@ -80,7 +83,7 @@ private final class StandardProgramTemplate: @unchecked Sendable {
         let readWriteData = blob[readOnlyEndIdx ..< readWriteEndIdx]
 
         slice = slice.dropFirst(Int(readOnlyLen + readWriteLen))
-        guard let codeLength: UInt32 = slice.decode(length: 4), slice.startIndex + Int(codeLength) <= slice.endIndex else {
+        guard let codeLength: UInt32 = slice.decode(length: 4), Int(codeLength) == slice.count else {
             throw StandardProgram.Error.invalidCodeLength
         }
 

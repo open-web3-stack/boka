@@ -21,11 +21,17 @@ public func accumulate(
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
-    let transfers = arguments.compactMap(\.deferredTransfers)
-    let transferAmount = transfers.reduce(Balance(0)) { $0 + $1.amount }
-    if transferAmount.value > 0 {
-        accumulatingAccountDetails.balance += transferAmount
-        logger.debug("updating balance for service \(serviceIndex): \(accumulatingAccountDetails.balance)")
+    var credited = false
+    for argument in arguments {
+        guard let transfer = argument.deferredTransfers else { continue }
+        if transfer.destinationSupervisor {
+            accumulatingAccountDetails.supervisorBalance += transfer.amount
+        } else {
+            accumulatingAccountDetails.balance += transfer.amount
+        }
+        credited = true
+    }
+    if credited {
         state.accounts.set(serviceAccount: serviceIndex, account: accumulatingAccountDetails)
     }
 
@@ -37,9 +43,7 @@ public func accumulate(
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
-    let codeBlob = try CodeAndMeta(data: preimage).codeBlob
-
-    if codeBlob.count > config.value.maxServiceCodeSize {
+    if preimage.count > config.value.maxServiceCodeSize {
         return .init(state: state, transfers: [], commitment: nil, gasUsed: Gas(0), provide: [])
     }
 
@@ -67,12 +71,12 @@ public func accumulate(
     let ctx = AccumulateContext(context: contextContent, config: config, timeslot: timeslot, inputs: arguments)
     let argumentData = try JamEncoder.encode(UInt(timeslot), UInt(serviceIndex), UInt(arguments.count))
 
-    logger.debug("=== Service \(serviceIndex): about to invokePVM with codeBlob size: \(codeBlob.count), gas: \(gas) ===")
+    logger.debug("=== Service \(serviceIndex): about to invokePVM with codeBlob size: \(preimage.count), gas: \(gas) ===")
 
     let (exitReason, gas, output) = await invokePVM(
         config: config,
         executionMode: state.executionMode,
-        blob: codeBlob,
+        blob: preimage,
         pc: 5,
         gas: gas,
         argumentData: argumentData,

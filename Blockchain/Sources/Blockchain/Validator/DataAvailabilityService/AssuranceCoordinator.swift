@@ -1,4 +1,3 @@
-import Codec
 import Foundation
 import TracingUtils
 import Utils
@@ -40,23 +39,13 @@ public actor AssuranceCoordinator {
                 throw DataAvailabilityError.invalidWorkReport
             }
 
-            // Verify the parent hash matches
-            guard assurance.parentHash == parentHash else {
-                throw DataAvailabilityError.invalidWorkReport
-            }
-
             // Verify the signature
             let validatorKey = currentValidators[Int(assurance.validatorIndex)]
             guard let publicKey = try? Ed25519.PublicKey(from: validatorKey.ed25519) else {
                 throw DataAvailabilityError.invalidWorkReport
             }
 
-            // Create the message: $jam_available || blake(encode(parentHash, bitfield))
-            // Per spec eq:assurance-sig, the message is $jam_available || blake(encode(parentHash, assurance))
-            let bitfieldData = try JamEncoder.encode(assurance.assurance)
-            let payload = try JamEncoder.encode(parentHash, bitfieldData)
-            let message = try JamEncoder.encode(UInt8(0x01), payload.blake2b256hash())
-            let signatureMessage = Data("\u{0E}$jam_available".utf8) + message
+            let signatureMessage = assurance.signingPayload(parentHash: parentHash)
 
             guard publicKey.verify(signature: assurance.signature, message: signatureMessage) else {
                 throw DataAvailabilityError.invalidWorkReport
@@ -86,31 +75,20 @@ public actor AssuranceCoordinator {
         var validItems: [ExtrinsicAvailability.AssuranceItem] = []
 
         for assurance in assurances {
-            // 1. Verify the assurance is for the correct parent hash
-            guard assurance.parentHash == parentHash else {
-                logger.warning("Assurance parent hash mismatch: expected \(parentHash), got \(assurance.parentHash)")
-                continue
-            }
-
             // Check validator index is within range
             guard assurance.validatorIndex < UInt32(currentValidators.count) else {
                 logger.warning("Invalid validator index in assurance: \(assurance.validatorIndex)")
                 continue
             }
 
-            // 2. Verify each assurance signature
+            // Verify each assurance signature
             let validatorKey = currentValidators[Int(assurance.validatorIndex)]
             guard let publicKey = try? Ed25519.PublicKey(from: validatorKey.ed25519) else {
                 logger.warning("Failed to create public key for validator \(assurance.validatorIndex)")
                 continue
             }
 
-            // Create the message: $jam_available || blake(encode(parentHash, bitfield))
-            // Per spec eq:assurance-sig, the message is $jam_available || blake(encode(parentHash, assurance))
-            let bitfieldData = try JamEncoder.encode(assurance.assurance)
-            let payload = try JamEncoder.encode(parentHash, bitfieldData)
-            let message = try JamEncoder.encode(UInt8(0x01), payload.blake2b256hash())
-            let signatureMessage = Data("\u{0E}$jam_available".utf8) + message
+            let signatureMessage = assurance.signingPayload(parentHash: parentHash)
 
             guard publicKey.verify(signature: assurance.signature, message: signatureMessage) else {
                 logger.warning("Invalid signature for validator \(assurance.validatorIndex)")
@@ -127,7 +105,7 @@ public actor AssuranceCoordinator {
             try validAssurances.append(item)
         }
 
-        // 3. Return the valid assurances
+        // Return the valid assurances
         logger.info("Verified \(validItems.count)/\(assurances.count) assurances")
         return validAssurances
     }

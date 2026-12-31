@@ -98,7 +98,7 @@ public final class BlockAuthor: ServiceBase2, @unchecked Sendable, OnBeforeEpoch
             vrfOutput = try secretKey.getOutput(vrfInputData: inputData)
         }
 
-        let entropySource = try secretKey.ietfVRFSign(vrfInputData: SigningContext.entropyInputData(entropy: vrfOutput))
+        let entropySource = try secretKey.thinVRFSign(vrfInputData: SigningContext.entropyInputData(entropy: vrfOutput))
 
         let authorIndex = state.value.currentValidators.firstIndex { publicKey.data == $0.bandersnatch }
         guard let authorIndex else {
@@ -108,7 +108,7 @@ public final class BlockAuthor: ServiceBase2, @unchecked Sendable, OnBeforeEpoch
         let safroleResult = try state.value.updateSafrole(
             config: config,
             slot: timeslot,
-            entropy: Bandersnatch.getIetfSignatureOutput(signature: entropySource),
+            entropy: Bandersnatch.getThinSignatureOutput(signature: entropySource),
             offenders: state.value.judgements.punishSet,
             extrinsics: extrinsic.tickets,
         )
@@ -128,7 +128,7 @@ public final class BlockAuthor: ServiceBase2, @unchecked Sendable, OnBeforeEpoch
         let encodedHeader = try JamEncoder.encode(unsignedHeader)
 
         let seal = if let ticket {
-            try secretKey.ietfVRFSign(
+            try secretKey.thinVRFSign(
                 vrfInputData: SigningContext.safroleTicketInputData(
                     entropy: sealEntropy,
                     attempt: ticket.ticket.attempt,
@@ -136,7 +136,7 @@ public final class BlockAuthor: ServiceBase2, @unchecked Sendable, OnBeforeEpoch
                 auxData: encodedHeader,
             )
         } else {
-            try secretKey.ietfVRFSign(
+            try secretKey.thinVRFSign(
                 vrfInputData: SigningContext.fallbackSealInputData(entropy: sealEntropy),
                 auxData: encodedHeader,
             )

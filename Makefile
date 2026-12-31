@@ -13,7 +13,7 @@ deps: .lib/libbls.a .lib/libbandersnatch_vrfs.a .lib/libec.a .lib/libed25519_zeb
 .lib/libbls.a: $(wildcard Utils/Sources/bls/src/*)
 	./scripts/build-rust-libs.sh
 
-.lib/libbandersnatch_vrfs.a: $(wildcard Utils/Sources/bandersnatch/src/*)
+.lib/libbandersnatch_vrfs.a: $(wildcard Utils/Sources/bandersnatch/src/*) Utils/Sources/bandersnatch/Cargo.toml Cargo.lock
 	./scripts/build-rust-libs.sh
 
 .lib/libec.a: $(wildcard Utils/Sources/erasure-coding/src/*)

@@ -37,19 +37,20 @@ Replace `<tag-or-commit>` with a release tag or a chosen upstream commit SHA.
 The [jam-conformance/jam-fuzzing reports guide](https://github.com/jam-conformance/jam-fuzzing/blob/main/reports/README.md) describes the trace layout and how to unpack archived versions.
 
 1. Fetch `jam-fuzzing` separately. If the target version is archived under `reports/<gp-version>.tar.zst/`, unpack it first.
-2. Copy the selected case directories unchanged, including available parent/genesis steps and JSON files:
+2. Copy the case directories unchanged, including available parent/genesis steps and JSON files:
 
    ```text
    jam-fuzzing/reports/<gp-version>/traces/<case>/
        → boka/JAMTests/fuzz/<gp-version>/<case>/
    ```
 
-3. Record the source commit and protocol configuration with the import. For local runs, record the generator version and settings.
-4. Select the matching GP version and protocol configuration in `FuzzTests.swift`. CI selects enabled tests named `v<digits>_interpreter` and `v<digits>_jit` for each mode.
+3. Keep only the current GP campaign under `fuzz/`. Remove older version directories when replacing the campaign. Keep `fuzz/crypto/` separate. Earlier campaigns remain in Git history.
+4. In `FuzzTests.swift`, record the source commit, GP version, protocol configuration and number of numbered binary steps. For local runs, record the generator version and settings.
+5. Update both replay test names. CI selects `v<digits>_interpreter` and `v<digits>_jit` for each mode.
 
 If no matching fuzz reports exist:
 - Use the new vectors and their bundled block-import traces.
-- Keep old fuzz files under their original version. Disable incompatible tests with `.disabled("reason")`, not an empty test body. Keep files needed by argument loaders even when tests are disabled.
+- Remove the obsolete campaign and its replay tests together. Keep the crypto fixtures and tests.
 - Add new-version tests when matching cases become available. Until then, that fuzz coverage is missing.
 
 ## Other sources

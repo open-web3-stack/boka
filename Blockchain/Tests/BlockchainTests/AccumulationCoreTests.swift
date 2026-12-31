@@ -40,6 +40,7 @@ struct AccumulationCoreTests {
         let transfers = DeferredTransfers(
             sender: 1,
             destination: 2,
+            destinationSupervisor: true,
             amount: Balance(300),
             memo: data128(4),
             gasLimit: Gas(500),
@@ -54,6 +55,7 @@ struct AccumulationCoreTests {
         #expect(decoded.operandTuple == nil)
         #expect(decoded.deferredTransfers?.sender == transfers.sender)
         #expect(decoded.deferredTransfers?.destination == transfers.destination)
+        #expect(decoded.deferredTransfers?.destinationSupervisor == true)
         #expect(decoded.deferredTransfers?.amount == transfers.amount)
         #expect(decoded.deferredTransfers?.memo == transfers.memo)
         #expect(decoded.deferredTransfers?.gasLimit == transfers.gasLimit)
@@ -64,6 +66,67 @@ struct AccumulationCoreTests {
         #expect(throws: DecodingError.self) {
             _ = try JamDecoder.decode(AccumulationInput.self, from: JamEncoder.encode(UInt(2)))
         }
+    }
+
+    @Test
+    func transferPartitionRespectsSupervisorCreationSlotAndOrder() async throws {
+        var accounts = State.dummy(config: config)
+        var supervisor = ServiceAccount.dummy(config: config).toDetails()
+        supervisor.supervisor = 1
+        supervisor.createdAt = 10
+        accounts.set(serviceAccount: 1, account: supervisor)
+
+        var junior = ServiceAccount.dummy(config: config).toDetails()
+        junior.supervisor = 1
+        junior.supervisorCreationSlot = 10
+        accounts.set(serviceAccount: 2, account: junior)
+
+        let transfers = [ServiceIndex(2), 1, 2].map { destination in
+            DeferredTransfers(
+                sender: 3,
+                destination: destination,
+                destinationSupervisor: false,
+                amount: Balance(1),
+                memo: Data128(),
+                gasLimit: Gas(1),
+            )
+        }
+
+        let first = try await State.partitionTransfers(transfers, services: [], accounts: accounts)
+        #expect(first.ready.map(\.destination) == [2, 2])
+        #expect(first.queued.map(\.destination) == [1])
+
+        let second = try await State.partitionTransfers(transfers, services: [1], accounts: accounts)
+        #expect(second.ready.map(\.destination) == [1])
+        #expect(second.queued.map(\.destination) == [2, 2])
+
+        supervisor.createdAt = 11
+        accounts.set(serviceAccount: 1, account: supervisor)
+        let recreated = try await State.partitionTransfers(transfers, services: [1], accounts: accounts)
+        #expect(recreated.ready.map(\.destination) == [2, 1, 2])
+        #expect(recreated.queued.isEmpty)
+    }
+
+    @Test
+    func footprintOverflowDoesNotMutateAccount() {
+        var account = ServiceAccount.dummy(config: config).toDetails()
+        account.totalByteLength = .max
+        let key = Data([1])
+        let value = Data([2])
+
+        let storageBytes = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)
+        let requestBytes = account.updateFootprintPreimage(oldValue: nil, newValue: [], length: 1)
+        #expect(!storageBytes && !requestBytes)
+        #expect(account.itemsCount == 0)
+        #expect(account.totalByteLength == .max)
+
+        account.totalByteLength = 0
+        account.itemsCount = .max
+        let storageItems = account.updateFootprintStorage(key: key, oldValue: nil, newValue: value)
+        let requestItems = account.updateFootprintPreimage(oldValue: nil, newValue: [], length: 1)
+        #expect(!storageItems && !requestItems)
+        #expect(account.itemsCount == .max)
+        #expect(account.totalByteLength == 0)
     }
 
     @Test
@@ -201,7 +264,7 @@ struct AccumulationCoreTests {
     }
 
     @Test
-    func accountChangesApplyRemovesLastAndSkipsEarlierUpdatesForRemovedService() async throws {
+    func accountChangesApplyRemovesEarlierUpdatesForEjectedService() async throws {
         var state = State.dummy(config: config)
         state.set(serviceAccount: 32, account: ServiceAccount.dummy(config: config).toDetails())
         let accounts = ServiceAccountsMutRef(state)
