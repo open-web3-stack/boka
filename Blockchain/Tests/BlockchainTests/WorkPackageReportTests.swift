@@ -98,9 +98,34 @@ struct WorkPackageReportTests {
         #expect(try await package.authorizationCode(serviceAccounts: accounts) == preimage)
         #expect(try await package.authorizer(serviceAccounts: accounts) == Blake2b256.hash(codeBlob, configurationBlob))
 
+        for metadata in [Data(), Data([0xFF, 0xFE]), Data(repeating: 0xFF, count: 128)] {
+            let prefix = Data(UInt(metadata.count).encode(method: .variableWidth))
+            let opaque = StubServiceAccounts(preimages: [
+                .init(serviceAccount: 42, timeslot: 33, hash: codeHash): prefix + metadata + codeBlob,
+            ])
+            #expect(try await package.authorizer(serviceAccounts: opaque) == Blake2b256.hash(codeBlob, configurationBlob))
+        }
+
         let emptyAccounts = StubServiceAccounts()
         #expect(try await package.authorizationCode(serviceAccounts: emptyAccounts) == nil)
         #expect(try await package.authorizer(serviceAccounts: emptyAccounts) == nil)
+    }
+
+    @Test
+    func authorizerRejectsInvalidMetadataLength() async throws {
+        let package = WorkPackage.dummy(config: .tiny)
+        let key = StubServiceAccounts.LookupKey(
+            serviceAccount: package.authorizationServiceIndex,
+            timeslot: package.context.lookupAnchor.timeslot,
+            hash: package.authorizationCodeHash,
+        )
+
+        for preimage in [Data([0x80]), Data([3, 1, 2]), Data(repeating: 0xFF, count: 9)] {
+            let accounts = StubServiceAccounts(preimages: [key: preimage])
+            await #expect(throws: CodeAndMeta.Error.invalidMetadataLength) {
+                try await package.authorizer(serviceAccounts: accounts)
+            }
+        }
     }
 
     @Test
