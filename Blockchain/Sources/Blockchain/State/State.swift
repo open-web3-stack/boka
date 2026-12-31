@@ -415,7 +415,7 @@ extension State: ServiceAccounts {
             } else if lookupHistory.count == 2 {
                 isAvailable = lookupHistory[0] <= timeslot && timeslot < lookupHistory[1]
             } else if lookupHistory.count == 3 {
-                isAvailable = lookupHistory[0] <= timeslot && timeslot < lookupHistory[1] && lookupHistory[2] <= timeslot
+                isAvailable = (lookupHistory[0] <= timeslot && timeslot < lookupHistory[1]) || lookupHistory[2] <= timeslot
             }
 
             return isAvailable ? preimage : nil

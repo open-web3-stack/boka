@@ -35,15 +35,18 @@ struct HostCallTests {
         return vm.readRegister(Registers.Index(raw: 7))
     }
 
-    private func makeRefineContext(accounts: State) -> RefineContext {
-        RefineContext(
+    private func makeRefineContext(accounts: State, lookupTimeslot: TimeslotIndex) -> RefineContext {
+        var package = WorkPackage.dummy(config: config)
+        package.context.lookupAnchor.timeslot = lookupTimeslot
+
+        return RefineContext(
             config: config,
             context: .init(pvms: [:], exports: []),
             importSegments: [],
             exportSegmentOffset: 0,
             service: 1,
             serviceAccounts: accounts,
-            workPackage: WorkPackage.dummy(config: config),
+            workPackage: package,
             workItemIndex: 0,
             authorizerTrace: Data(),
         )
@@ -51,7 +54,7 @@ struct HostCallTests {
 
     @Test
     func compiledHandleSurvivesModuleExpunge() async throws {
-        let context = makeRefineContext(accounts: State.dummy(config: config))
+        let context = makeRefineContext(accounts: State.dummy(config: config), lookupTimeslot: 0)
         let vm = try machine(data: code)
         let length = UInt64(code.count)
 
@@ -81,12 +84,20 @@ struct HostCallTests {
         accounts.set(serviceAccount: 1, preimageHash: hash, value: preimage)
         try await accounts.set(serviceAccount: 1, preimageHash: hash, length: UInt32(preimage.count), value: [0])
 
-        let context = makeRefineContext(accounts: accounts)
+        let context = makeRefineContext(accounts: accounts, lookupTimeslot: 0)
         let vm = try machine(data: hash.data)
 
         #expect(await run(context, vm, 9, 1, address, 1024, 1, .max) == 0)
         #expect(vm.getGas() == GasInt(100_000 - 1862 - 366))
         #expect(await run(context, vm, 9, 1, address, 1024, 1, 2) == HostCallResultCode.NONE.rawValue)
+
+        try await accounts.set(serviceAccount: 1, preimageHash: hash, length: UInt32(preimage.count), value: [2, 4, 6])
+        for slot: TimeslotIndex in 1 ... 7 {
+            let context = makeRefineContext(accounts: accounts, lookupTimeslot: slot)
+            let result = await run(context, vm, 9, 1, address, 1024, 1, .max)
+            let available = [2, 3, 6, 7].contains(slot)
+            #expect(result == (available ? 0 : HostCallResultCode.NONE.rawValue), "lookup slot \(slot)")
+        }
     }
 
     private func makeAccumulateContext() -> AccumulateContext {
@@ -148,6 +159,24 @@ struct HostCallTests {
         #expect(vm.getGas() == GasInt(100_000 - 4 * 575 - 500))
         #expect(x.transfers.first?.destinationSupervisor == true)
         #expect(x.transfers.first?.sender == 2)
+    }
+
+    @Test
+    func preimageHashAddressDoesNotWrap() async throws {
+        let context = makeAccumulateContext()
+        let vm = try machine(data: Blake2b256.hash(code).data)
+        let invalidAddress = (UInt64(1) << 32) + address
+
+        for call: UInt32 in [24, 25, 26] {
+            vm.writeRegister(Registers.Index(raw: 7), UInt64.max)
+            vm.writeRegister(Registers.Index(raw: 8), invalidAddress)
+            vm.writeRegister(Registers.Index(raw: 9), code.count)
+            let outcome = await context.dispatch(index: call, state: vm)
+            guard case .exit(.panic(.trap)) = outcome else {
+                Issue.record("Expected host call \(call) to panic, got \(outcome)")
+                continue
+            }
+        }
     }
 
     @Test

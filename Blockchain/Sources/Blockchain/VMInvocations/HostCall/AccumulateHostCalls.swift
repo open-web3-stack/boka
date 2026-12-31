@@ -580,7 +580,8 @@ extension AccumulateResultContext {
             vm.hostResult(.HUH)
             return nil
         }
-        guard let data = try? vm.readMemory(address: address, length: 32), let hash = Data32(data) else {
+        let data = try vm.hostData(address: address, length: 32)
+        guard let hash = Data32(data) else {
             throw VMInvocationsError.panic
         }
 
